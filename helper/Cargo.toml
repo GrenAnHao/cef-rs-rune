@@ -1,0 +1,14 @@
+[package]
+name = "cef-rs-rune-helper"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "CEF subprocess executable (cef-rs-helper) for cef-rs-rune hosts"
+
+[[bin]]
+name = "cef-rs-helper"
+path = "src/main.rs"
+
+[dependencies]
+cef-rs-runtime.workspace = true

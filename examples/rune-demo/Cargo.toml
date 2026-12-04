@@ -1,0 +1,22 @@
+[package]
+name = "cef-rs-rune-examples"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+default-run = "rune-cef-demo"
+description = "Rune desktop browser examples over cef-rs-rune"
+
+[[bin]]
+name = "rune-cef-demo"
+path = "src/main.rs"
+
+[[bin]]
+name = "rune-cef-example"
+path = "src/bin/rune-cef-example.rs"
+
+[dependencies]
+cef-rs-rune = { path = "../.." }
+cef-rs-component.workspace = true
+rune.workspace = true
+rune-media.workspace = true
