@@ -1,57 +1,93 @@
+<div align="center">
+
 # cef-rs-rune
 
-A **Windows x64** [Rune](https://github.com/anomalyco/rune) UI adapter and desktop browser host built on [`cef-rs-component`](https://github.com/GrenAnHao/cef-rs-component) (`CEF 156.0.31` / `cef-rs 156.7.0`).
+**Windows x64 [Rune](https://github.com/anomalyco/rune) UI adapter & desktop browser host built on [`cef-rs-component`](https://github.com/GrenAnHao/cef-rs-component).**
 
-- **Zero-copy D3D11 → D3D12 OSR (default):** CEF `OnAcceleratedPaint` exports quad-buffered shared NT handles synchronized via named D3D11/D3D12 fences (`SharedTextureExportMode::D3d12NamedFence`) and `--use-adapter-luid` directly into `rune_media::native_surface::NativeSurface::push_shared` with zero CPU pixel map/readback (`maps == 0`).
-- **Software OSR fallback (`RenderPreference::SoftwareRequired`):** Bounded CPU BGRA upload into `NativeSurface::push_bytes`.
-- **Native child HWND (opt-in):** Alloy `SetAsChild` (`RuneNativeCefBrowser`) for plain Win32 child-window hosting.
-- **Full desktop integration:** Input & keymap, IMM32/IME composition, cursor sync, Win32 per-monitor DPI drag guard (`install_win32_dpi_drag_guard`), Rune/Win32/CEF context menus, JS Object Repository bridge, and async operations (`AsyncOpLedger`).
+[![CI](https://github.com/GrenAnHao/cef-rs-rune/actions/workflows/ci.yml/badge.svg)](https://github.com/GrenAnHao/cef-rs-rune/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/GrenAnHao/cef-rs-rune?color=6366f1&label=Release)](https://github.com/GrenAnHao/cef-rs-rune/releases)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20x64%20MSVC-0078d4)](https://github.com/GrenAnHao/cef-rs-rune)
+[![CEF](https://img.shields.io/badge/CEF-156.0.31-4285f4)](https://github.com/tauri-apps/cef-rs/tree/7b6bf84e76e919790bd61df077e29dc4132eb5e2)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22c55e)](LICENSE)
 
-| Item | Value |
-| --- | --- |
-| Platform | Windows x64 MSVC (`x86_64-pc-windows-msvc`) |
-| Core scaffold | [`cef-rs-component`](https://github.com/GrenAnHao/cef-rs-component) (`9ddc3a795b8c83d312053d1353505978834a5c75`) |
-| UI framework | Official [`anomalyco/rune`](https://github.com/anomalyco/rune) (`579565039d2920c60641f24608928ddd0286ee68`) |
-| CEF / Rust bindings | `156.0.31` / [`cef-rs`](https://github.com/tauri-apps/cef-rs/tree/7b6bf84e76e919790bd61df077e29dc4132eb5e2) `156.7.0+156.0.31` |
-| Prebuilt binaries | [GitHub Releases](https://github.com/GrenAnHao/cef-rs-rune/releases) (Windows x64 `.zip` + `SHA256SUMS.txt`) |
-| License | [MIT](LICENSE) |
+[Showcase](#showcase) · [Features](#features) · [Downloads](#downloads) · [Integration](#integration) · [Quick Start](#quick-start)
 
----
+</div>
 
-## Screenshots
+## Showcase
 
-Captured headlessly on Windows x64 (`D3D11 -> D3D12` shared-texture OSR on `NVIDIA GeForce RTX 3080 Ti Laptop GPU`) via Rune's `--snap` / `--realtime` headless renderer and `CefRuneBrowser::capture_screenshot_png`:
+Headlessly captured on Windows x64 (`D3D11 → D3D12` shared-texture OSR on `NVIDIA GeForce RTX 3080 Ti Laptop GPU`) via Rune's `--snap` renderer and `CefRuneBrowser::capture_screenshot_png`:
 
-### 1. Multi-Tab Rune Browser (`rune-cef-demo`)
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/images/rune-demo-osr.png">
+        <img src="docs/images/rune-demo-osr.png" alt="rune-cef-demo zero-copy OSR with HUD overlay and Find bar" width="100%" />
+      </a>
+      <br />
+      <b><code>rune-cef-demo</code> · Zero-Copy OSR + HUD</b>
+      <br />
+      <sub>D3D11 → D3D12 shared textures (<code>GPU:1 SW:0 Maps:0</code>), translucent Rune HUD overlay, floating Find bar &amp; live <code>Shot</code> status.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/images/rune-demo-page-shot.png">
+        <img src="docs/images/rune-demo-page-shot.png" alt="rune-cef-demo in-app viewport PNG capture" width="100%" />
+      </a>
+      <br />
+      <b>In-App Viewport Capture (<code>Shot</code>)</b>
+      <br />
+      <sub>Browser-only PNG exported directly via <code>CefRuneBrowser::capture_screenshot_png()</code> and <code>--shot-out</code>.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/images/rune-example-home.png">
+        <img src="docs/images/rune-example-home.png" alt="rune-cef-example Home and Inspector Sidebar" width="100%" />
+      </a>
+      <br />
+      <b><code>rune-cef-example</code> · Desktop Host &amp; Inspector</b>
+      <br />
+      <sub>Menu bar, multi-tab strip, Tweak Rendering sliders, and async JS execution/eval sidebar.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/images/rune-example-features.png">
+        <img src="docs/images/rune-example-features.png" alt="rune-cef-example Multi-tab and Find-in-Page" width="100%" />
+      </a>
+      <br />
+      <b>Multi-Tab, Find-in-Page &amp; UX Fixtures</b>
+      <br />
+      <sub>Live Chromium Find highlights (<code>1 / 2</code>), file dialogs, permissions, downloads, and status bar.</sub>
+    </td>
+  </tr>
+</table>
 
-- Zero-copy D3D11 → D3D12 OSR (`GPU:1 SW:0 Maps:0`), translucent Rune HUD overlay (`Rune HUD · D3D11 -> D3D12 Zero-Copy`), floating Find bar, and live in-app PNG screenshot (`Shot` button):
+<details>
+<summary>Screenshot &amp; Headless Capture CLI</summary>
 
-![rune-cef-demo zero-copy OSR with HUD overlay and Find bar](docs/images/rune-demo-osr.png)
-
-- Viewport-only PNG exported directly from CEF via the in-app **Shot** button (`CefRuneBrowser::capture_screenshot_png` / `--shot-out`):
-
-![rune-cef-demo in-app viewport PNG capture](docs/images/rune-demo-page-shot.png)
-
-### 2. Full Feature & Test Host (`rune-cef-example`)
-
-| Getting Started & Inspector Sidebar | Multi-Tab, Find-in-Page & Desktop UX Fixtures |
-| :---: | :---: |
-| ![rune-cef-example Home and Inspector Sidebar](docs/images/rune-example-home.png) | ![rune-cef-example Multi-tab and Find-in-Page](docs/images/rune-example-features.png) |
-
-- **Built-in screenshot tools:**
-  - Click **Shot** in the toolbar (or **File → Capture Screenshot (PNG)** in `rune-cef-example`) to save a PNG of the browser viewport; pass `--shot-out <path.png>` to control the output path.
-  - Debug builds also support Rune's headless snapshot driver directly:
+- **In-app PNG capture:** Click **Shot** in the toolbar (or **File → Capture Screenshot (PNG)** in `rune-cef-example`) to save the active Chromium viewport as a PNG. Pass `--shot-out <path.png>` to specify the output path.
+- **Full-window headless capture (debug builds):**
 
 ```powershell
-# Example: capture full window UI + live Chromium OSR frame headlessly
 .\rune-cef-demo.exe --backend auto --shot-out page-shot.png --snap full-window.png --realtime --at 6.0 --scale 1.0 --settle
 ```
 
----
+</details>
 
-## Prebuilt Binaries (GitHub Releases)
+## Features
 
-Every `v*` tag builds and publishes ready-to-run Windows x64 archives via [GitHub Actions Release CI](.github/workflows/release.yml) on the [Releases page](https://github.com/GrenAnHao/cef-rs-rune/releases):
+| Render Path | Mechanism | Best For |
+| --- | --- | --- |
+| **D3D11 → D3D12 OSR** *(default)* | `OnAcceleratedPaint` quad-buffered NT handles + named fences (`D3d12NamedFence`) &amp; `--use-adapter-luid` into `NativeSurface::push_shared` (`maps == 0`) | Zero-copy desktop UI overlays, HUDs &amp; transforms |
+| **Software OSR** | `RenderPreference::SoftwareRequired` with bounded CPU BGRA upload into `NativeSurface::push_bytes` | VM / headless / software GPU fallback |
+| **Native Child HWND** | Opt-in Alloy `SetAsChild` (`RuneNativeCefBrowser`) for plain Win32 child hosting | Direct Win32 composition without OSR compositing |
+
+- **Desktop Input &amp; Windowing:** Keymap translation, IMM32/IME composition, cursor sync, and Win32 per-monitor DPI drag guard (`install_win32_dpi_drag_guard`).
+- **Browser Chrome &amp; Capabilities:** Rune/Win32/CEF context menus, Find-in-Page, View Source modal, PDF export, and PNG screenshot capture.
+- **Host / JS Bridge &amp; Async Ops:** Bounded JS Object Repository RPC and cancellation-safe async requests (`AsyncOpLedger`).
+
+## Downloads
+
+Ready-to-run Windows x64 archives are published for every `v*` tag on [GitHub Releases](https://github.com/GrenAnHao/cef-rs-rune/releases) via [Release CI](.github/workflows/release.yml).
 
 | Artifact | Contents |
 | --- | --- |
@@ -59,21 +95,16 @@ Every `v*` tag builds and publishes ready-to-run Windows x64 archives via [GitHu
 | `cef-rs-rune-example-win-x64-v<version>.zip` | `rune-cef-example.exe` + `cef-rs-helper.exe` + CEF `156.0.31` runtime + `component-runtime.json` |
 | `SHA256SUMS.txt` / `*.sha256` | SHA-256 checksums for all release archives |
 
-Verify checksum and launch after extracting:
-
 ```powershell
+# Verify archive integrity, extract, and launch
 Get-FileHash .\cef-rs-rune-demo-win-x64-v0.1.0.zip -Algorithm SHA256
-# Then extract and run:
 .\rune-cef-demo.exe
-# Or launch the full test host:
 .\rune-cef-example.exe
 ```
 
----
+## Integration
 
-## Use `cef-rs-rune` in Your Own Rune App
-
-Add `cef-rs-rune`, official `rune`, and Rune's required `[patch.crates-io]` entries to your workspace `Cargo.toml` (Cargo does not inherit `[patch.crates-io]` from dependencies):
+Add `cef-rs-rune`, official `rune`, and Rune's required `[patch.crates-io]` entries to your workspace `Cargo.toml` *(Cargo does not inherit `[patch.crates-io]` from dependencies)*:
 
 ```toml
 [dependencies]
@@ -93,61 +124,71 @@ accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "579
 accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "579565039d2920c60641f24608928ddd0286ee68" }
 ```
 
-### Subprocess helper (`cef-rs-helper.exe`) & Packaging
-
-Your app needs the matching `cef-rs-helper.exe` built from the same `cef-rs-runtime` cohort (`CEF-RS-COMPONENT|helper|schema=1|...`):
+Your app must ship the matching `cef-rs-helper.exe` from the same `cef-rs-runtime` cohort (`CEF-RS-COMPONENT|helper|schema=1|...`):
 
 ```powershell
 cargo install --locked --git https://github.com/GrenAnHao/cef-rs-rune --rev <commit-sha> cef-rs-rune-helper --bin cef-rs-helper
 ```
 
-Then stage your app executable, `cef-rs-helper.exe`, and the CEF `156.0.31` runtime into one directory using [`scripts/package-component.ps1`](scripts/package-component.ps1).
+Then bundle your executable, `cef-rs-helper.exe`, and CEF `156.0.31` runtime files with [`scripts/package-component.ps1`](scripts/package-component.ps1).
 
----
+<details>
+<summary>Pinned Versions &amp; Upstream Commits</summary>
 
-## Quick Start (Examples & Tests)
+| Dependency | Pinned Reference |
+| --- | --- |
+| Platform | Windows x64 MSVC (`x86_64-pc-windows-msvc`) |
+| [`cef-rs-component`](https://github.com/GrenAnHao/cef-rs-component) | `9ddc3a795b8c83d312053d1353505978834a5c75` |
+| [`anomalyco/rune`](https://github.com/anomalyco/rune) | `579565039d2920c60641f24608928ddd0286ee68` |
+| [`cef-rs`](https://github.com/tauri-apps/cef-rs/tree/7b6bf84e76e919790bd61df077e29dc4132eb5e2) / CEF | `156.7.0+156.0.31` (`7b6bf84e76e919790bd61df077e29dc4132eb5e2`) |
 
-Prerequisites on Windows x64: Rust (`x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools, CMake, native Ninja, and Git. First build exports CEF `156.0.31` into `.cef/156.0.31_windows_x86_64` (several GB).
+</details>
+
+## Quick Start
+
+**Prerequisites (Windows x64):** Rust (`x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools, CMake, native Ninja, and Git *(first build exports CEF `156.0.31` into `.cef/156.0.31_windows_x86_64`)*.
 
 ```powershell
-# 1. Run the multi-tab Rune desktop browser (D3D11 -> D3D12 zero-copy OSR by default)
+# Launch the Rune multi-tab demo (D3D11 -> D3D12 zero-copy OSR)
 .\scripts\run-rune.ps1
 
-# Modes & backends
-.\scripts\run-rune.ps1 -Backend D3d11 -SmokeSeconds 8
-.\scripts\run-rune.ps1 -Backend Software -SmokeSeconds 8
-.\scripts\run-rune.ps1 -NativeHwnd -SmokeSeconds 6
-.\scripts\run-rune.ps1 -ContextMenu Win32
-.\scripts\run-rune.ps1 -Release -BuildOnly
-
-# 2. Run the full Rune example & 16-stage E2E test suite
+# Launch the full example & 16-stage E2E test suite
 .\scripts\run-rune-example.ps1
 .\scripts\run-rune-example.ps1 -Backend D3d11 -VerifyTests
 
-# 3. Unit tests & checks
+# Workspace checks & unit tests
 cargo fmt --all -- --check
 cargo check --locked --workspace --target x86_64-pc-windows-msvc
 cargo test --locked --target x86_64-pc-windows-msvc -p cef-rs-rune --lib
 cargo test --locked --target x86_64-pc-windows-msvc -p cef-rs-rune-examples --bin rune-cef-example
 ```
 
-> **Note:** On Windows PowerShell 5.1, `AmsiScanBuffer` (`0xc0000005`) can occasionally crash Cargo's test runner. Prefer PowerShell 7 (`pwsh`) if you encounter that.
+<details>
+<summary>More Modes &amp; Build Flags</summary>
 
----
+```powershell
+.\scripts\run-rune.ps1 -Backend D3d11 -SmokeSeconds 8
+.\scripts\run-rune.ps1 -Backend Software -SmokeSeconds 8
+.\scripts\run-rune.ps1 -NativeHwnd -SmokeSeconds 6
+.\scripts\run-rune.ps1 -ContextMenu Win32
+.\scripts\run-rune.ps1 -Release -BuildOnly
+```
+
+</details>
+
+> [!NOTE]
+> On Windows PowerShell 5.1, `AmsiScanBuffer` (`0xc0000005`) can occasionally crash Cargo's test runner. Prefer PowerShell 7 (`pwsh`) if you encounter that.
 
 ## Repository Layout
 
-```text
-  src/                     cef-rs-rune library (CefRuneBrowser, RuneNativeCefBrowser, RuneSurfaceTarget, IME/keymap/menu/DPI guard)
-  helper/                  cef-rs-rune-helper crate building cef-rs-helper.exe
-  examples/rune-demo/      Multi-tab browser (rune-cef-demo) & full test host (rune-cef-example)
-  scripts/                 Build, staging, and packaging helpers
-```
-
----
+| Path | Role |
+| --- | --- |
+| [`src/`](src) | `cef-rs-rune` adapter library (`CefRuneBrowser`, `RuneNativeCefBrowser`, `RuneSurfaceTarget`, IME/keymap/menu/DPI guard) |
+| [`helper/`](helper) | `cef-rs-rune-helper` subprocess executable (`cef-rs-helper.exe`) |
+| [`examples/rune-demo/`](examples/rune-demo) | Multi-tab browser (`rune-cef-demo`) &amp; full showcase / verification host (`rune-cef-example`) |
+| [`docs/images/`](docs/images) | Verified headless render &amp; in-app capture screenshots |
+| [`scripts/`](scripts) | Build, staging, and [`package-component.ps1`](scripts/package-component.ps1) packaging helpers |
 
 ## License
 
-Source code in this repository is released under the [MIT License](LICENSE).
-
-That MIT license covers **this project's source**, not the Chromium Embedded Framework binaries you download, export, or ship beside the executables. CEF and Chromium have their **own licenses and attribution requirements** (`LICENSE.txt` and Chromium `about:credits` in the CEF distribution).
+Source code in this repository is released under the [MIT License](LICENSE). That license covers **this project's source only**, not Chromium Embedded Framework binaries you download, export, or distribute alongside builds (`LICENSE.txt` and Chromium `about:credits` in the CEF distribution).
