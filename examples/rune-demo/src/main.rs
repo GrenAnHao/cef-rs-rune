@@ -89,8 +89,16 @@ struct AppState {
     pending_initial_url: Option<String>,
     smoke_eval: Option<AsyncOpFuture<Option<String>>>,
     smoke_finished: bool,
+    headless_started: bool,
+    shot_seq: u64,
     last_shot_bytes: Option<usize>,
     pending_shot: Option<AsyncOpFuture<Vec<u8>>>,
+}
+
+impl Drop for AppState {
+    fn drop(&mut self) {
+        self.shutdown_sync();
+    }
 }
 
 impl AppState {
@@ -127,6 +135,8 @@ impl AppState {
             pending_initial_url: None,
             smoke_eval: None,
             smoke_finished: false,
+            headless_started: false,
+            shot_seq: 0,
             last_shot_bytes: None,
             pending_shot: None,
         }
@@ -411,6 +421,35 @@ impl AppState {
         }
         tx.wake_after(Duration::from_millis(16));
     }
+
+    fn shutdown_sync(&mut self) {
+        if self.runtime.is_none() {
+            self.tabs.clear();
+            return;
+        }
+        for tab in &self.tabs {
+            match &tab.view {
+                TabView::Osr(b) => b.retire(),
+                TabView::Native(n) => n.retire(),
+            }
+        }
+        self.tabs.clear();
+        if let Some(mut rt) = self.runtime.take() {
+            let ticket =
+                rt.request_shutdown(CloseMode::Force, Instant::now() + Duration::from_secs(2));
+            for _ in 0..50 {
+                if matches!(
+                    rt.poll_shutdown(&ticket),
+                    ShutdownStatus::Ready | ShutdownStatus::Stopped
+                ) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = rt.finish_shutdown();
+        }
+        self.shutdown_ticket = None;
+    }
 }
 
 fn on_setup(s: &mut AppState, waker: Waker) {
@@ -420,6 +459,16 @@ fn on_setup(s: &mut AppState, waker: Waker) {
 
 fn on_poll(s: &mut AppState, _dt: f64, tx: &mut Tx) -> bool {
     let mut changed = s.dispatcher.take_dirty();
+
+    if rune::is_headless()
+        && !s.headless_started
+        && s.runtime.is_none()
+        && s.shutdown_ticket.is_none()
+    {
+        s.headless_started = true;
+        s.on_window_ready(None, adapter_luid(), tx.scale().max(0.5), tx);
+        changed = true;
+    }
 
     if let Some(rt) = s.runtime.as_mut() {
         if s.cli.thread_mode == ThreadMode::Integrated {
@@ -485,14 +534,46 @@ fn on_poll(s: &mut AppState, _dt: f64, tx: &mut Tx) -> bool {
         s.pending_shot = None;
         match res {
             Ok(bytes) => {
-                s.last_shot_bytes = Some(bytes.len());
-                s.status_note = format!("Screenshot PNG: {} bytes", bytes.len());
+                s.shot_seq += 1;
+                let out_path = s.cli.shot_out.clone().unwrap_or_else(|| {
+                    std::env::temp_dir().join(format!(
+                        "cef-rs-rune-shot-{}-{}.png",
+                        std::process::id(),
+                        s.shot_seq
+                    ))
+                });
+                if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match std::fs::write(&out_path, &bytes) {
+                    Ok(()) => {
+                        s.last_shot_bytes = Some(bytes.len());
+                        let name = out_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("shot.png");
+                        s.status_note = format!("Saved PNG ({} B): {name}", bytes.len());
+                        println!(
+                            "RUNE_DEMO_SHOT_SAVED={} bytes={}",
+                            out_path.display(),
+                            bytes.len()
+                        );
+                    }
+                    Err(err) => {
+                        s.status_note = format!("Screenshot save failed: {err}");
+                    }
+                }
             }
             Err(err) => {
                 s.status_note = format!("Screenshot failed: {err:?}");
             }
         }
         changed = true;
+    }
+    if s.pending_shot.is_some() {
+        tx.wake_after(Duration::from_millis(16));
     }
 
     // Smoke test driver
@@ -654,26 +735,7 @@ fn on_close_request(s: &mut AppState, tx: &mut Tx) -> CloseResponse {
 }
 
 fn on_quit(s: &mut AppState, _tx: &mut Tx) {
-    for tab in &s.tabs {
-        match &tab.view {
-            TabView::Osr(b) => b.retire(),
-            TabView::Native(n) => n.retire(),
-        }
-    }
-    if let Some(rt) = s.runtime.as_mut() {
-        let ticket = rt.request_shutdown(CloseMode::Force, Instant::now() + Duration::from_secs(2));
-        for _ in 0..50 {
-            if matches!(
-                rt.poll_shutdown(&ticket),
-                ShutdownStatus::Ready | ShutdownStatus::Stopped
-            ) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let _ = rt.finish_shutdown();
-        s.runtime = None;
-    }
+    s.shutdown_sync();
 }
 
 fn view(s: &AppState, _cx: &mut Cx<AppState>) -> El {

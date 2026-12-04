@@ -66,6 +66,7 @@ pub struct ExampleConfig {
     pub initial_url: Option<String>,
     pub smoke: Option<Duration>,
     pub verify_tests: bool,
+    pub shot_out: Option<PathBuf>,
 }
 
 impl ExampleConfig {
@@ -88,7 +89,7 @@ impl ExampleConfig {
                 Some(
                     n @ ("--bundle" | "--helper" | "--cache-root" | "--mode" | "--backend"
                     | "--host-mode" | "--context-menu" | "--url" | "--smoke-ms"
-                    | "--verify-tests"),
+                    | "--verify-tests" | "--shot-out"),
                 ) => n.to_owned(),
                 _ => return Err(format!("unknown argument {arg:?}")),
             };
@@ -189,6 +190,20 @@ impl ExampleConfig {
             Some(_) => return Err("--verify-tests must be true or false".into()),
         };
 
+        let shot_out = values
+            .remove("--shot-out")
+            .map(|v| {
+                let raw = v
+                    .into_string()
+                    .map_err(|_| "--shot-out must be valid UTF-8".to_owned())?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err("--shot-out must not be empty".to_owned());
+                }
+                Ok(PathBuf::from(trimmed))
+            })
+            .transpose()?;
+
         Ok(Some(Self {
             bundle,
             helper,
@@ -200,11 +215,12 @@ impl ExampleConfig {
             initial_url,
             smoke,
             verify_tests,
+            shot_out,
         }))
     }
 }
 
-pub const STANDALONE_USAGE: &str = "rune-cef-example [--bundle <dir>] [--helper <exe>] [--cache-root <dir>] [--mode Threaded|Integrated] [--backend D3d11|Software|Auto] [--host-mode osr|native-hwnd] [--context-menu rune|win32|cef|true|false] [--url <url>] [--smoke-ms 100..60000] [--verify-tests true|false]";
+pub const STANDALONE_USAGE: &str = "rune-cef-example [--bundle <dir>] [--helper <exe>] [--cache-root <dir>] [--mode Threaded|Integrated] [--backend D3d11|Software|Auto] [--host-mode osr|native-hwnd] [--context-menu rune|win32|cef|true|false] [--url <url>] [--smoke-ms 100..60000] [--verify-tests true|false] [--shot-out <path>]";
 
 fn default_cache_root(bundle: &Path) -> PathBuf {
     let cargo_root = PathBuf::from(r"E:\cargo-target\cef-rs-rune\tmp");

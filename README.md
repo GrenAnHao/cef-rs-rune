@@ -13,7 +13,61 @@ A **Windows x64** [Rune](https://github.com/anomalyco/rune) UI adapter and deskt
 | Core scaffold | [`cef-rs-component`](https://github.com/GrenAnHao/cef-rs-component) (`9ddc3a795b8c83d312053d1353505978834a5c75`) |
 | UI framework | Official [`anomalyco/rune`](https://github.com/anomalyco/rune) (`579565039d2920c60641f24608928ddd0286ee68`) |
 | CEF / Rust bindings | `156.0.31` / [`cef-rs`](https://github.com/tauri-apps/cef-rs/tree/7b6bf84e76e919790bd61df077e29dc4132eb5e2) `156.7.0+156.0.31` |
+| Prebuilt binaries | [GitHub Releases](https://github.com/GrenAnHao/cef-rs-rune/releases) (Windows x64 `.zip` + `SHA256SUMS.txt`) |
 | License | [MIT](LICENSE) |
+
+---
+
+## Screenshots
+
+Captured headlessly on Windows x64 (`D3D11 -> D3D12` shared-texture OSR on `NVIDIA GeForce RTX 3080 Ti Laptop GPU`) via Rune's `--snap` / `--realtime` headless renderer and `CefRuneBrowser::capture_screenshot_png`:
+
+### 1. Multi-Tab Rune Browser (`rune-cef-demo`)
+
+- Zero-copy D3D11 → D3D12 OSR (`GPU:1 SW:0 Maps:0`), translucent Rune HUD overlay (`Rune HUD · D3D11 -> D3D12 Zero-Copy`), floating Find bar, and live in-app PNG screenshot (`Shot` button):
+
+![rune-cef-demo zero-copy OSR with HUD overlay and Find bar](docs/images/rune-demo-osr.png)
+
+- Viewport-only PNG exported directly from CEF via the in-app **Shot** button (`CefRuneBrowser::capture_screenshot_png` / `--shot-out`):
+
+![rune-cef-demo in-app viewport PNG capture](docs/images/rune-demo-page-shot.png)
+
+### 2. Full Feature & Test Host (`rune-cef-example`)
+
+| Getting Started & Inspector Sidebar | Multi-Tab, Find-in-Page & Desktop UX Fixtures |
+| :---: | :---: |
+| ![rune-cef-example Home and Inspector Sidebar](docs/images/rune-example-home.png) | ![rune-cef-example Multi-tab and Find-in-Page](docs/images/rune-example-features.png) |
+
+- **Built-in screenshot tools:**
+  - Click **Shot** in the toolbar (or **File → Capture Screenshot (PNG)** in `rune-cef-example`) to save a PNG of the browser viewport; pass `--shot-out <path.png>` to control the output path.
+  - Debug builds also support Rune's headless snapshot driver directly:
+
+```powershell
+# Example: capture full window UI + live Chromium OSR frame headlessly
+.\rune-cef-demo.exe --backend auto --shot-out page-shot.png --snap full-window.png --realtime --at 6.0 --scale 1.0 --settle
+```
+
+---
+
+## Prebuilt Binaries (GitHub Releases)
+
+Every `v*` tag builds and publishes ready-to-run Windows x64 archives via [GitHub Actions Release CI](.github/workflows/release.yml) on the [Releases page](https://github.com/GrenAnHao/cef-rs-rune/releases):
+
+| Artifact | Contents |
+| --- | --- |
+| `cef-rs-rune-demo-win-x64-v<version>.zip` | `rune-cef-demo.exe` + `cef-rs-helper.exe` + CEF `156.0.31` runtime + `component-runtime.json` |
+| `cef-rs-rune-example-win-x64-v<version>.zip` | `rune-cef-example.exe` + `cef-rs-helper.exe` + CEF `156.0.31` runtime + `component-runtime.json` |
+| `SHA256SUMS.txt` / `*.sha256` | SHA-256 checksums for all release archives |
+
+Verify checksum and launch after extracting:
+
+```powershell
+Get-FileHash .\cef-rs-rune-demo-win-x64-v0.1.0.zip -Algorithm SHA256
+# Then extract and run:
+.\rune-cef-demo.exe
+# Or launch the full test host:
+.\rune-cef-example.exe
+```
 
 ---
 

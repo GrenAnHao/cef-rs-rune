@@ -295,6 +295,10 @@ fn render_menu_bar() -> El {
                     "file.clear_auth",
                     "ClearHttpAuthCredentials",
                 ))
+                .item(PopupItem::new(
+                    "file.screenshot",
+                    "Capture Screenshot (PNG)",
+                ))
                 .separator()
                 .item(PopupItem::new("file.exit", "Exit"))
         }))
@@ -375,6 +379,7 @@ fn dispatch_menu_id(s: &mut ExampleAppState, id: &str, tx: &mut Tx) {
         "file.zoom_reset" => Some(ExampleAction::ZoomReset),
         "file.mute" => Some(ExampleAction::ToggleAudioMute),
         "file.clear_auth" => Some(ExampleAction::ClearHttpAuthCredentials),
+        "file.screenshot" => Some(ExampleAction::CaptureScreenshot),
         "file.exit" => Some(ExampleAction::ExitApp),
         "view.sidebar" => Some(ExampleAction::ToggleSidebar),
         "view.download_info" => Some(ExampleAction::ToggleDownloadInfo),
@@ -606,6 +611,15 @@ fn render_nav_bar(s: &ExampleAppState, active_tab: Option<&ExampleTabModel>) -> 
                 if let Some(url) = st.model.active_tab().map(|t| t.address_edit.text.clone()) {
                     st.apply_action(ExampleAction::NavigateActive(url), tx);
                 }
+            },
+        ))
+        .child(action_btn(
+            "nav-shot",
+            "Shot",
+            s.runtime.is_some(),
+            false,
+            |st, tx| {
+                st.apply_action(ExampleAction::CaptureScreenshot, tx);
             },
         ))
         .child(

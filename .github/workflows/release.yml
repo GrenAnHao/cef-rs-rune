@@ -1,0 +1,227 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: 'Release version tag (e.g. 0.1.0 or v0.1.0) when triggered manually'
+        required: false
+        default: '0.1.0'
+
+permissions:
+  contents: write
+
+env:
+  CEF_VERSION: 156.0.31
+  CEF_RS_REV: 7b6bf84e76e919790bd61df077e29dc4132eb5e2
+  TARGET: x86_64-pc-windows-msvc
+
+jobs:
+  release-windows-x64:
+    name: Build & Package Windows x64 Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_TARGET_DIR: C:\t
+      CARGO_INCREMENTAL: 0
+      CL: /utf-8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-directories: |
+            C:\t
+
+      - name: Cache exported CEF SDK
+        id: cache-cef
+        uses: actions/cache@v4
+        with:
+          path: C:\cef\156.0.31_windows_x86_64
+          key: cef-${{ env.CEF_VERSION }}-${{ env.CEF_RS_REV }}-win64
+
+      - name: Export CEF SDK if cache missed
+        if: steps.cache-cef.outputs.cache-hit != 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          cargo install --locked --git https://github.com/tauri-apps/cef-rs --rev $env:CEF_RS_REV export-cef-dir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path C:\cef | Out-Null
+          export-cef-dir --force C:\cef\156.0.31_windows_x86_64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Ensure working native Ninja
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          . .\scripts\common.ps1
+          try {
+            $ninja = Resolve-Ninja
+            Write-Host "Using Ninja: $ninja"
+          } catch {
+            Write-Host "Installing ninja via pip..."
+            python -m pip install --user ninja
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $scriptsDir = (python -c "import sysconfig; print(sysconfig.get_path('scripts', 'nt_user'))").Trim()
+            if (Test-Path $scriptsDir) {
+              "$scriptsDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+
+      - name: Determine release version
+        id: version
+        run: |
+          $raw = if ($env:GITHUB_REF -like 'refs/tags/*') {
+            $env:GITHUB_REF_NAME
+          } else {
+            '${{ github.event.inputs.release_version }}'
+          }
+          if ([string]::IsNullOrWhiteSpace($raw)) { $raw = '0.1.0' }
+          $ver = if ($raw.StartsWith('v')) { $raw } else { "v$raw" }
+          $clean = $ver.TrimStart('v')
+          "tag=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "clean=$clean" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Release tag=$ver clean=$clean"
+
+      - name: Build Windows x64 Release binaries
+        env:
+          CEF_PATH: C:\cef\156.0.31_windows_x86_64
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          . .\scripts\common.ps1
+          try {
+            $ninja = Resolve-Ninja
+            $env:PATH = (Split-Path -Parent $ninja) + ';' + $env:PATH
+          } catch {}
+          Import-MsvcEnvironment
+          Set-Utf8CompilerFlag
+          cargo build --locked --release --target $env:TARGET -p cef-rs-rune-helper --bin cef-rs-helper
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --target $env:TARGET -p cef-rs-rune-examples --bin rune-cef-demo --bin rune-cef-example
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage and validate component bundles
+        env:
+          CEF_PATH: C:\cef\156.0.31_windows_x86_64
+          REL_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $binDir = Join-Path $env:CARGO_TARGET_DIR "$env:TARGET\release"
+          $helperExe = Join-Path $binDir 'cef-rs-helper.exe'
+          $stageRoot = Join-Path $env:RUNNER_TEMP 'cef-rs-rune-release'
+          New-Item -ItemType Directory -Force -Path $stageRoot | Out-Null
+
+          $targets = @(
+            @{ Name = "cef-rs-rune-demo-win-x64-$env:REL_TAG"; Bin = 'rune-cef-demo.exe' },
+            @{ Name = "cef-rs-rune-example-win-x64-$env:REL_TAG"; Bin = 'rune-cef-example.exe' }
+          )
+
+          foreach ($t in $targets) {
+            $bundleDir = Join-Path $stageRoot $t.Name
+            $hostExe = Join-Path $binDir $t.Bin
+            & .\scripts\package-component.ps1 `
+              -HostExecutable $hostExe `
+              -HelperExecutable $helperExe `
+              -CefPath $env:CEF_PATH `
+              -OutputDirectory $bundleDir `
+              -HostBuildVersion $env:REL_TAG `
+              -ComponentVersion '0.1.0'
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $manifestPath = Join-Path $bundleDir 'component-runtime.json'
+            $manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
+            if ($manifest.schema -ne 1) { throw "Unexpected manifest schema in $manifestPath" }
+            if ($manifest.target -ne $env:TARGET) { throw "Unexpected target in $manifestPath" }
+            if ($manifest.cef_version -ne $env:CEF_VERSION) { throw "Unexpected CEF version in $manifestPath" }
+
+            foreach ($pair in @($manifest.host, $manifest.helper)) {
+              $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $bundleDir $pair.file_name)).Hash.ToLowerInvariant()
+              if ($actual -ne $pair.sha256) { throw "SHA256 mismatch for $($pair.file_name)" }
+            }
+            foreach ($entry in $manifest.runtime) {
+              $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $bundleDir $entry.path)).Hash.ToLowerInvariant()
+              if ($actual -ne $entry.sha256) { throw "SHA256 mismatch for $($entry.path)" }
+            }
+            Write-Host "Validated bundle: $bundleDir ($($manifest.runtime.Count) runtime files)"
+          }
+
+      - name: Archive release bundles and generate SHA256SUMS
+        env:
+          REL_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          $stageRoot = Join-Path $env:RUNNER_TEMP 'cef-rs-rune-release'
+          $distDir = Join-Path $env:GITHUB_WORKSPACE 'dist'
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+
+          $names = @(
+            "cef-rs-rune-demo-win-x64-$env:REL_TAG",
+            "cef-rs-rune-example-win-x64-$env:REL_TAG"
+          )
+          $sums = @()
+          $sevenZip = Get-Command 7z -ErrorAction SilentlyContinue
+
+          foreach ($name in $names) {
+            $bundleDir = Join-Path $stageRoot $name
+            $zipPath = Join-Path $distDir "$name.zip"
+            if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+            if ($sevenZip) {
+              & $sevenZip.Source a -tzip -mx=5 $zipPath $bundleDir | Out-Null
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            } else {
+              Compress-Archive -Path $bundleDir -DestinationPath $zipPath -CompressionLevel Optimal
+            }
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+            $zipName = [IO.Path]::GetFileName($zipPath)
+            Set-Content -Path "$zipPath.sha256" -Value "$hash *$zipName" -Encoding ascii
+            $sums += "$hash *$zipName"
+            Write-Host "Packaged $zipName ($hash)"
+          }
+
+          Set-Content -Path (Join-Path $distDir 'SHA256SUMS.txt') -Value ($sums -join "`n") -Encoding ascii
+          Get-ChildItem $distDir | Select-Object Name, Length
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cef-rs-rune-win-x64-${{ steps.version.outputs.tag }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: cef-rs-rune ${{ steps.version.outputs.tag }}
+          draft: false
+          prerelease: false
+          files: |
+            dist/*.zip
+            dist/*.sha256
+            dist/SHA256SUMS.txt
+          body: |
+            Windows x64 (`x86_64-pc-windows-msvc`) Release builds for **cef-rs-rune ${{ steps.version.outputs.tag }}**.
+
+            ### Included Archives
+            - `cef-rs-rune-demo-win-x64-${{ steps.version.outputs.tag }}.zip`: Multi-tab Rune browser demo (`rune-cef-demo.exe`) + `cef-rs-helper.exe` + CEF `156.0.31` runtime + `component-runtime.json`.
+            - `cef-rs-rune-example-win-x64-${{ steps.version.outputs.tag }}.zip`: Full `cef-rs-rune` showcase & desktop feature test suite (`rune-cef-example.exe`) + `cef-rs-helper.exe` + CEF `156.0.31` runtime + `component-runtime.json`.
+            - `SHA256SUMS.txt` / `*.sha256`: SHA-256 verification sums.
+
+            ### Verification (PowerShell)
+            ```powershell
+            Get-FileHash .\cef-rs-rune-demo-win-x64-${{ steps.version.outputs.tag }}.zip -Algorithm SHA256
+            ```

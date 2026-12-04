@@ -11,6 +11,7 @@ pub struct CliOptions {
     pub context_menu_mode: ContextMenuMode,
     pub initial_url: Option<String>,
     pub smoke_ms: Option<u64>,
+    pub shot_out: Option<std::path::PathBuf>,
 }
 
 impl Default for CliOptions {
@@ -22,6 +23,7 @@ impl Default for CliOptions {
             context_menu_mode: ContextMenuMode::RunePopup,
             initial_url: None,
             smoke_ms: None,
+            shot_out: None,
         }
     }
 }
@@ -83,6 +85,15 @@ impl CliOptions {
                     if let Some(val) = next {
                         if let Ok(ms) = val.parse::<u64>() {
                             opts.smoke_ms = Some(ms.max(500));
+                        }
+                        i += 1;
+                    }
+                }
+                "--shot-out" => {
+                    if let Some(val) = next {
+                        let trimmed = val.trim();
+                        if !trimmed.is_empty() {
+                            opts.shot_out = Some(std::path::PathBuf::from(trimmed));
                         }
                         i += 1;
                     }

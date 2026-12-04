@@ -21,9 +21,9 @@ use std::{
 };
 
 use cef_rs_rune::{
-    CefRuneBrowser, ContextMenuConfig, ContextMenuMode, PdfExportStatus, PdfExportTicket,
-    RuneNativeCefBrowser, RuneSurfaceStats, RuneUiDispatcher, Runtime, RuntimeServices,
-    ShutdownStatus, ShutdownTicket, StartError, adapter_luid,
+    AsyncOpFuture, CefRuneBrowser, ContextMenuConfig, ContextMenuMode, PdfExportStatus,
+    PdfExportTicket, RuneNativeCefBrowser, RuneSurfaceStats, RuneUiDispatcher, Runtime,
+    RuntimeServices, ShutdownStatus, ShutdownTicket, StartError, adapter_luid,
     contracts::{
         BrowserConfig, BrowserId, BrowserKeyEventKind, BrowserOptions, BrowserSurfaceMode,
         CefFeatureState, NativeChildHwndConfig, PixelRect, ProfileStorage, RenderPreference,
@@ -136,6 +136,7 @@ pub(crate) enum ExampleAction {
         accept: bool,
     },
     ResolveBeforeUnload(bool),
+    CaptureScreenshot,
     ExitApp,
 }
 
@@ -391,6 +392,16 @@ impl ExampleTabView {
             }
         }
     }
+
+    pub(crate) fn capture_screenshot_png(
+        &self,
+        timeout: Option<Duration>,
+    ) -> AsyncOpFuture<Vec<u8>> {
+        match self {
+            Self::Osr(b) => b.capture_screenshot_png(timeout),
+            Self::Native(n) => n.capture_screenshot_png(timeout),
+        }
+    }
 }
 
 pub(crate) struct TabRuntime {
@@ -607,7 +618,16 @@ pub(crate) struct ExampleAppState {
     verify_finished: bool,
     stress_test: Option<(u64, u8, Instant)>,
     resize_hack: Option<(u8, Instant)>,
+    headless_started: bool,
+    shot_seq: u64,
+    pending_shot: Option<(u64, AsyncOpFuture<Vec<u8>>)>,
     run_error: Option<String>,
+}
+
+impl Drop for ExampleAppState {
+    fn drop(&mut self) {
+        self.shutdown_sync();
+    }
 }
 
 impl ExampleAppState {
@@ -674,6 +694,9 @@ impl ExampleAppState {
             verify_finished: false,
             stress_test: None,
             resize_hack: None,
+            headless_started: false,
+            shot_seq: 0,
+            pending_shot: None,
             run_error: None,
         }
     }
@@ -838,7 +861,6 @@ impl ExampleAppState {
         legacy_binding: bool,
     ) -> Result<u64, String> {
         let rt = self.runtime.as_mut().ok_or("Runtime absent")?;
-        let parent_hwnd = self.window_hwnd.ok_or("parent HWND unavailable")?;
         let tab_id = self.next_tab_id;
         self.next_tab_id += 1;
 
@@ -880,9 +902,12 @@ impl ExampleAppState {
 
         match self.config.host_mode {
             ExampleHostMode::Osr => {
-                options = options.with_parent_hwnd(parent_hwnd);
+                if let Some(hwnd) = self.window_hwnd {
+                    options = options.with_parent_hwnd(hwnd);
+                }
             }
             ExampleHostMode::NativeHwnd => {
+                let parent_hwnd = self.window_hwnd.ok_or("parent HWND unavailable")?;
                 options = options.with_surface_mode(BrowserSurfaceMode::NativeChildHwnd(
                     NativeChildHwndConfig {
                         parent_hwnd,
@@ -927,6 +952,7 @@ impl ExampleAppState {
                 ExampleTabView::Osr(b)
             }
             ExampleHostMode::NativeHwnd => {
+                let parent_hwnd = self.window_hwnd.ok_or("parent HWND unavailable")?;
                 let n = RuneNativeCefBrowser::new(attachment, parent_hwnd, 1)
                     .map_err(|e| format!("native view tab {tab_id}: {e:?}"))?;
                 ExampleTabView::Native(n)
@@ -1502,6 +1528,18 @@ impl ExampleAppState {
                     }
                 }
                 self.sync_tab_visibility();
+            }
+            ExampleAction::CaptureScreenshot => {
+                if let Some(id) = self.model.active_tab
+                    && let Some(t_rt) = self.tabs.get(&id)
+                {
+                    let fut = t_rt
+                        .view
+                        .capture_screenshot_png(Some(Duration::from_secs(4)));
+                    self.pending_shot = Some((id, fut));
+                    self.status_note = "Capturing PNG screenshot...".to_owned();
+                    tx.wake_after(Duration::from_millis(16));
+                }
             }
             ExampleAction::ExitApp => {
                 self.begin_window_close(tx);
@@ -2236,6 +2274,17 @@ fn on_setup(s: &mut ExampleAppState, waker: Waker) {
 fn on_poll(s: &mut ExampleAppState, _dt: f64, tx: &mut Tx) -> bool {
     let mut changed = s.dispatcher.take_dirty();
 
+    if rune::is_headless()
+        && !s.headless_started
+        && s.runtime.is_none()
+        && !s.startup_failed
+        && s.shutdown_ticket.is_none()
+    {
+        s.headless_started = true;
+        s.on_window_ready(None, adapter_luid(), tx.scale().max(0.5), tx);
+        changed = true;
+    }
+
     if s.config.mode == ThreadMode::Integrated
         && let Some(rt) = s.runtime.as_mut()
     {
@@ -2735,6 +2784,57 @@ fn on_poll(s: &mut ExampleAppState, _dt: f64, tx: &mut Tx) -> bool {
 
     s.sync_tab_visibility();
 
+    // Poll in-app PNG screenshot future.
+    if let Some((tab_id, mut fut)) = s.pending_shot.take() {
+        match fut.try_take() {
+            Some(Ok(bytes)) => {
+                s.shot_seq += 1;
+                let out_path = s.config.shot_out.clone().unwrap_or_else(|| {
+                    s.config
+                        .cache_root
+                        .join("screenshots")
+                        .join(format!("tab-{tab_id}-{}.png", s.shot_seq))
+                });
+                if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match std::fs::write(&out_path, &bytes) {
+                    Ok(()) => {
+                        let name = out_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("shot.png");
+                        let msg = format!("Saved PNG ({} B): {name}", bytes.len());
+                        s.status_note = msg.clone();
+                        if let Some(t) = s.model.tab_mut(tab_id) {
+                            t.output_message = msg;
+                            t.status_message.clear();
+                        }
+                        println!(
+                            "RUNE_EXAMPLE_SHOT_SAVED={} bytes={}",
+                            out_path.display(),
+                            bytes.len()
+                        );
+                    }
+                    Err(err) => {
+                        s.status_note = format!("Screenshot save failed: {err}");
+                    }
+                }
+                changed = true;
+            }
+            Some(Err(err)) => {
+                s.status_note = format!("Screenshot failed: {err:?}");
+                changed = true;
+            }
+            None => {
+                s.pending_shot = Some((tab_id, fut));
+                tx.wake_after(Duration::from_millis(16));
+            }
+        }
+    }
+
     // Quit cleanly when user closes last tab.
     if (s.model.quit_requested || (s.model.window_close_pending && s.tabs.is_empty()))
         && s.config.smoke.is_none()
@@ -2900,24 +3000,36 @@ fn on_close_request(s: &mut ExampleAppState, tx: &mut Tx) -> CloseResponse {
     }
 }
 
-fn on_quit(s: &mut ExampleAppState, _tx: &mut Tx) {
-    for t in s.tabs.values() {
-        t.view.retire();
-    }
-    s.tabs.clear();
-    if let Some(mut rt) = s.runtime.take() {
-        let ticket = rt.request_shutdown(CloseMode::Force, Instant::now() + Duration::from_secs(2));
-        for _ in 0..50 {
-            if matches!(
-                rt.poll_shutdown(&ticket),
-                ShutdownStatus::Ready | ShutdownStatus::Stopped
-            ) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
+impl ExampleAppState {
+    fn shutdown_sync(&mut self) {
+        if self.runtime.is_none() {
+            self.tabs.clear();
+            return;
         }
-        let _ = rt.finish_shutdown();
+        for t in self.tabs.values() {
+            t.view.retire();
+        }
+        self.tabs.clear();
+        if let Some(mut rt) = self.runtime.take() {
+            let ticket =
+                rt.request_shutdown(CloseMode::Force, Instant::now() + Duration::from_secs(2));
+            for _ in 0..50 {
+                if matches!(
+                    rt.poll_shutdown(&ticket),
+                    ShutdownStatus::Ready | ShutdownStatus::Stopped
+                ) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = rt.finish_shutdown();
+        }
+        self.shutdown_ticket = None;
     }
+}
+
+fn on_quit(s: &mut ExampleAppState, _tx: &mut Tx) {
+    s.shutdown_sync();
 }
 
 fn view(s: &ExampleAppState, _cx: &mut Cx<ExampleAppState>) -> El {
