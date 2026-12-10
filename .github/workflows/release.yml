@@ -131,7 +131,7 @@ jobs:
           foreach ($t in $targets) {
             $bundleDir = Join-Path $stageRoot $t.Name
             $hostExe = Join-Path $binDir $t.Bin
-            & .\scripts\package-component.ps1 `
+            pwsh -NoProfile -File .\scripts\package-component.ps1 `
               -HostExecutable $hostExe `
               -HelperExecutable $helperExe `
               -CefPath $env:CEF_PATH `
@@ -139,6 +139,9 @@ jobs:
               -HostBuildVersion $env:REL_TAG `
               -ComponentVersion '0.1.0'
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Test-Path -LiteralPath (Join-Path $bundleDir $t.Bin))) {
+              throw "Missing staged host binary in $bundleDir"
+            }
 
             $manifestPath = Join-Path $bundleDir 'component-runtime.json'
             $manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
@@ -176,11 +179,17 @@ jobs:
 
           foreach ($name in $names) {
             $bundleDir = Join-Path $stageRoot $name
+            if (-not (Test-Path -LiteralPath $bundleDir)) {
+              throw "Missing staged bundle directory: $bundleDir"
+            }
             $zipPath = Join-Path $distDir "$name.zip"
             if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
             if ($sevenZip) {
-              & $sevenZip.Source a -tzip -mx=5 $zipPath $bundleDir | Out-Null
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $zipOut = & $sevenZip.Source a -tzip -mx=5 $zipPath $bundleDir 2>&1
+              if ($LASTEXITCODE -ne 0) {
+                $zipOut | Out-String | Write-Host
+                exit $LASTEXITCODE
+              }
             } else {
               Compress-Archive -Path $bundleDir -DestinationPath $zipPath -CompressionLevel Optimal
             }

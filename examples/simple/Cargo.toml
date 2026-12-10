@@ -1,0 +1,28 @@
+[package]
+name = "cef-rs-rune-simple"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Minimal and starter Rune + CEF examples built on CefRuneHost"
+
+[[bin]]
+name = "minimal-browser"
+path = "src/bin/minimal-browser.rs"
+
+[[bin]]
+name = "simple-tabs"
+path = "src/bin/simple-tabs.rs"
+
+[[bin]]
+name = "simple-js-bridge"
+path = "src/bin/simple-js-bridge.rs"
+
+[[bin]]
+name = "simple-net-intercept"
+path = "src/bin/simple-net-intercept.rs"
+
+[dependencies]
+cef-rs-rune = { path = "../.." }
+cef-rs-component.workspace = true
+rune.workspace = true

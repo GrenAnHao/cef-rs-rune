@@ -23,13 +23,14 @@ use cef_rs_rune::{
         SharedTextureExportMode, ThreadMode, TrustedContentPolicy, Viewport,
     },
     core::menu::MenuLimits,
-    install_win32_dpi_drag_guard,
+    core::outbound_drag::OutboundDragPolicy,
+    install_win32_dpi_drag_guard, install_win32_ole_drag,
     js_bridge::JsFrameScope,
     menu_context::MenuContextLimits,
     ports::{
         BrowserEventEnvelope, BrowserEventSink, CloseMode, FrameSink, OwnedFrame, PublishResult,
     },
-    window_hwnd,
+    uninstall_win32_ole_drag, window_hwnd,
 };
 use rune::{
     App, AppSpec, CloseResponse, CpuFirst, Cx, El, Ime, TextEdit, TextStyle, Tx, Waker, col, row,
@@ -156,6 +157,11 @@ impl AppState {
         self.window_hwnd = hwnd;
         self.adapter_luid = luid;
         self.window_scale = scale.max(0.5);
+        for tab in &self.tabs {
+            if let TabView::Osr(b) = &tab.view {
+                b.set_owner_hwnd(hwnd);
+            }
+        }
         if self.runtime.is_some() {
             return;
         }
@@ -217,16 +223,17 @@ impl AppState {
         match Runtime::start(config, services) {
             Ok(rt) => {
                 let _ = rt.configure_devtools(NonZeroUsize::new(4).expect("non-zero"));
-                if self.cli.context_menu_mode != ContextMenuMode::CefNative {
+                if !self.cli.native_hwnd && self.cli.context_menu_mode != ContextMenuMode::CefNative
+                {
                     let _ = rt.configure_context_menus(ContextMenuConfig {
                         capacity: NonZeroUsize::new(8).expect("non-zero"),
                         model_limits: MenuLimits {
                             max_entries: NonZeroUsize::new(64).expect("non-zero"),
-                            max_label_bytes: NonZeroUsize::new(256).expect("non-zero"),
-                            max_total_label_bytes: NonZeroUsize::new(8192).expect("non-zero"),
+                            max_label_bytes: NonZeroUsize::new(512).expect("non-zero"),
+                            max_total_label_bytes: NonZeroUsize::new(16384).expect("non-zero"),
                         },
                         context_limits: MenuContextLimits {
-                            max_frame_id_bytes: NonZeroUsize::new(256).expect("non-zero"),
+                            max_frame_id_bytes: NonZeroUsize::new(512).expect("non-zero"),
                             max_text_bytes: NonZeroUsize::new(16384).expect("non-zero"),
                             max_suggestions: NonZeroUsize::new(32).expect("non-zero"),
                             max_total_bytes: NonZeroUsize::new(65536).expect("non-zero"),
@@ -270,7 +277,8 @@ impl AppState {
         let mut options = BrowserOptions::default()
             .with_accelerated_osr(accelerated)
             .with_shared_texture_export(SharedTextureExportMode::D3d12NamedFence)
-            .with_headless_cdp(self.cli.native_hwnd);
+            .with_headless_cdp(self.cli.native_hwnd)
+            .with_outbound_drag_policy(OutboundDragPolicy::AllowAsync);
 
         let scale = self.window_scale.max(0.5);
         let (vp_x_dip, vp_y_dip, vp_w_dip, vp_h_dip) = match self.viewport_dip {
@@ -1175,10 +1183,14 @@ fn main() -> ExitCode {
 
     let app_handle_win = app.handle();
     let app_handle_rel = app.handle();
+    let ole_osr = !CliOptions::parse().native_hwnd;
 
     let app = app
         .on_window(move |win| {
             let _ = install_win32_dpi_drag_guard(win);
+            if ole_osr {
+                let _ = install_win32_ole_drag(win);
+            }
             let hwnd = window_hwnd(win);
             let luid = adapter_luid();
             let scale = win.scale().map_or(1.0, |s| (s as f32).max(0.5));
@@ -1186,9 +1198,17 @@ fn main() -> ExitCode {
                 s.on_window_ready(hwnd, luid, scale, tx);
             });
         })
-        .on_window_released(move |_win| {
+        .on_window_released(move |win| {
+            if ole_osr {
+                uninstall_win32_ole_drag(win);
+            }
             app_handle_rel.update(|s, _tx| {
                 s.window_hwnd = None;
+                for tab in &s.tabs {
+                    if let TabView::Osr(b) = &tab.view {
+                        b.set_owner_hwnd(None);
+                    }
+                }
             });
         });
 

@@ -46,14 +46,14 @@ use cef_rs_rune::{
         PermissionService, PopupDecision, PopupDisposition, PopupPolicy, PopupRequest,
         PopupService, PreKeyDecision,
     },
-    install_win32_dpi_drag_guard,
+    install_win32_dpi_drag_guard, install_win32_ole_drag,
     js_bridge::{EvalOutcome, EvalRequestId, JsBridgeConfig, JsFrameScope, MAX_JS_PAYLOAD_BYTES},
     menu_context::MenuContextLimits,
     ports::{
         BrowserEvent, BrowserEventEnvelope, BrowserEventSink, CloseMode, FrameSink, OwnedFrame,
         PublishResult, RequestId as BeforeUnloadRequestId, UiDispatcher as _,
     },
-    window_hwnd,
+    uninstall_win32_ole_drag, window_hwnd,
 };
 use rune::{
     App, AppSpec, CloseResponse, CpuFirst, Cx, El, FileDialogOptions, Ime, Key, KeyEvent,
@@ -711,6 +711,11 @@ impl ExampleAppState {
         self.window_hwnd = hwnd;
         self.adapter_luid = luid;
         self.window_scale = scale.max(0.5);
+        for tab in self.tabs.values() {
+            if let ExampleTabView::Osr(b) = &tab.view {
+                b.set_owner_hwnd(hwnd);
+            }
+        }
         if self.runtime.is_some() || self.startup_failed {
             return;
         }
@@ -813,15 +818,15 @@ impl ExampleAppState {
             let _ = rt.configure_context_menus(ContextMenuConfig {
                 capacity: nz(MAX_EXAMPLE_TABS),
                 model_limits: MenuLimits {
-                    max_entries: nz(32),
-                    max_label_bytes: nz(256),
-                    max_total_label_bytes: nz(2048),
+                    max_entries: nz(64),
+                    max_label_bytes: nz(512),
+                    max_total_label_bytes: nz(16384),
                 },
                 context_limits: MenuContextLimits {
                     max_frame_id_bytes: nz(512),
-                    max_text_bytes: nz(4096),
-                    max_suggestions: nz(5),
-                    max_total_bytes: nz(8192),
+                    max_text_bytes: nz(16384),
+                    max_suggestions: nz(32),
+                    max_total_bytes: nz(65536),
                 },
             });
             let _ = rt.configure_menu_navigation(true);
@@ -3054,6 +3059,7 @@ pub fn run(config: ExampleConfig) -> i32 {
         ExampleHostMode::NativeHwnd => "cef-rs-component Example (Rune Native HWND)",
     };
 
+    let osr_mode = config.host_mode == ExampleHostMode::Osr;
     *INITIAL_CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = Some(config);
     let spec = AppSpec {
         setup: Some(on_setup),
@@ -3074,6 +3080,9 @@ pub fn run(config: ExampleConfig) -> i32 {
     let app = app
         .on_window(move |win| {
             let _ = install_win32_dpi_drag_guard(win);
+            if osr_mode {
+                let _ = install_win32_ole_drag(win);
+            }
             let hwnd = window_hwnd(win);
             let luid = adapter_luid();
             let scale = win.scale().map_or(1.0, |s| (s as f32).max(0.5));
@@ -3081,9 +3090,17 @@ pub fn run(config: ExampleConfig) -> i32 {
                 s.on_window_ready(hwnd, luid, scale, tx);
             });
         })
-        .on_window_released(move |_win| {
+        .on_window_released(move |win| {
+            if osr_mode {
+                uninstall_win32_ole_drag(win);
+            }
             app_handle_rel.update(|s, _tx| {
                 s.window_hwnd = None;
+                for tab in s.tabs.values() {
+                    if let ExampleTabView::Osr(b) = &tab.view {
+                        b.set_owner_hwnd(None);
+                    }
+                }
             });
         });
 

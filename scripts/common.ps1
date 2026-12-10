@@ -77,11 +77,30 @@ function Get-PocFileSha256([string]$File) {
     } finally { $sha.Dispose() }
 }
 
+function Find-DefaultCefPath {
+    $relCef = ".cef\${PocCefVersion}_windows_x86_64"
+    $parentRoot = Split-Path -Parent $PocRoot
+    $candidates = @(
+        (Join-Path $PocRoot $relCef),
+        (Join-Path $parentRoot $relCef),
+        (Join-Path (Join-Path $parentRoot "cef-rs-component") $relCef)
+    )
+    foreach ($candidate in $candidates) {
+        $full = [IO.Path]::GetFullPath($candidate)
+        $versioned = Join-Path (Join-Path $full $PocCefVersion) "cef_windows_x86_64"
+        if ((Test-Path -LiteralPath (Join-Path $full "libcef.dll")) -or
+            (Test-Path -LiteralPath (Join-Path $versioned "libcef.dll"))) {
+            return $full
+        }
+    }
+    return [IO.Path]::GetFullPath((Join-Path $PocRoot $relCef))
+}
+
 function Resolve-CefPath {
-    param([string]$Configured)
+    param([string]$Configured = "")
     if ([string]::IsNullOrWhiteSpace($Configured)) {
-        if ($env:CEF_PATH) { $Configured = $env:CEF_PATH }
-        else { $Configured = Join-Path $PocRoot ".cef\${PocCefVersion}_windows_x86_64" }
+        if (-not [string]::IsNullOrWhiteSpace($env:CEF_PATH)) { $Configured = $env:CEF_PATH }
+        else { $Configured = Find-DefaultCefPath }
     }
     $resolved = [IO.Path]::GetFullPath($Configured)
     # Match cef-dll-sys: a versioned download takes precedence over a flat export.
@@ -90,7 +109,7 @@ function Resolve-CefPath {
         $resolved = Join-Path $versioned "cef_windows_x86_64"
     }
     if (-not (Test-Path $resolved)) {
-        throw "CEF runtime not found at $resolved. Run scripts\run.ps1 once (it downloads it), or pass -CefPath."
+        throw "CEF runtime not found at $resolved. Run scripts\run-rune.ps1 or scripts\run-rune-example.ps1 (auto-exports CEF $PocCefVersion), set CEF_PATH, or pass -CefPath."
     }
     foreach ($file in @("archive.json", "libcef.dll", "icudtl.dat", "CMakeLists.txt")) {
         if (-not (Test-Path (Join-Path $resolved $file))) {
@@ -104,6 +123,30 @@ function Resolve-CefPath {
         throw "CEF archive.json is not for CEF $PocCefVersion Windows x64. Do not mix binary and binding versions."
     }
     return $resolved
+}
+
+function Ensure-CefSdk {
+    param([string]$Configured = "")
+    if (-not [string]::IsNullOrWhiteSpace($Configured)) {
+        return Resolve-CefPath $Configured
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:CEF_PATH)) {
+        return Resolve-CefPath $env:CEF_PATH
+    }
+    $candidate = Find-DefaultCefPath
+    $versioned = Join-Path (Join-Path $candidate $PocCefVersion) "cef_windows_x86_64"
+    if ((-not (Test-Path -LiteralPath (Join-Path $candidate "libcef.dll"))) -and
+        (-not (Test-Path -LiteralPath (Join-Path $versioned "libcef.dll")))) {
+        $exportDir = Join-Path $PocRoot ".cef\${PocCefVersion}_windows_x86_64"
+        Write-Host "CEF $PocCefVersion runtime not found locally; exporting to $exportDir..."
+        if (-not (Get-Command export-cef-dir -ErrorAction SilentlyContinue)) {
+            Invoke-Checked 'cargo' @('install', '--locked', '--git', 'https://github.com/tauri-apps/cef-rs', '--rev', $PocRevision, 'export-cef-dir')
+        }
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $exportDir) | Out-Null
+        Invoke-Checked 'export-cef-dir' @('--force', $exportDir)
+        $candidate = $exportDir
+    }
+    return Resolve-CefPath $candidate
 }
 
 function Copy-CefRuntime {

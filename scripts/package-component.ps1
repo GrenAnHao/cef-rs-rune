@@ -21,7 +21,8 @@ function Get-PlainFullPath([string]$Value) {
 
 # Resolve existing directory identities through junctions/symlinks. Missing output
 # suffixes are appended only after resolving their nearest existing ancestor.
-Add-Type -TypeDefinition @'
+if (-not ('CefRs.Component.Build.DirectoryIdentity' -as [type])) {
+    Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
@@ -48,6 +49,7 @@ namespace CefRs.Component.Build {
     }
 }
 '@
+}
 function Get-PhysicalDirectory([string]$Path) {
     $current = Get-PlainFullPath $Path
     $suffix = New-Object 'System.Collections.Generic.Stack[string]'

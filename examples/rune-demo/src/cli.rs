@@ -20,7 +20,7 @@ impl Default for CliOptions {
             thread_mode: ThreadMode::Threaded,
             render_preference: RenderPreference::Auto,
             native_hwnd: false,
-            context_menu_mode: ContextMenuMode::RunePopup,
+            context_menu_mode: ContextMenuMode::CefNative,
             initial_url: None,
             smoke_ms: None,
             shot_out: None,
@@ -65,9 +65,10 @@ impl CliOptions {
                 "--context-menu" => {
                     if let Some(val) = next {
                         opts.context_menu_mode = match val.to_ascii_lowercase().as_str() {
-                            "cef" | "native" => ContextMenuMode::CefNative,
+                            "cef" | "native" | "false" => ContextMenuMode::CefNative,
                             "win32" => ContextMenuMode::Win32Native,
-                            _ => ContextMenuMode::RunePopup,
+                            "rune" | "true" => ContextMenuMode::RunePopup,
+                            _ => ContextMenuMode::CefNative,
                         };
                         i += 1;
                     }

@@ -24,13 +24,33 @@ use rune::{PopupAnchor, PopupItem, PopupMenu, Tx, Waker};
 /// Context menu presentation policy for a Rune browser host.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ContextMenuMode {
-    /// Let CEF present its default native context menu (unless suppressed).
+    /// Let CEF present its native Chromium Views/Aura context menu
+    /// (`CefMenuRunnerViewsAura` under OSR when `parent_hwnd` is set, or
+    /// CEF's native popup in `NativeChildHwnd` mode).
+    #[default]
     CefNative,
     /// Render the CEF context menu via Rune's native [`rune::Tx::popup_menu`].
-    #[default]
     RunePopup,
     /// Render the CEF context menu via `cef_rs_runtime::win32_menu::Win32ContextMenuHost`.
     Win32Native,
+}
+
+/// Strips Win32 `&` keyboard mnemonic prefixes from labels (unescaping `&&` to `&`)
+/// for UI toolkits such as Rune `PopupMenu` that display strings literally.
+fn strip_win32_mnemonic(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut chars = label.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '&' {
+            if chars.peek() == Some(&'&') {
+                out.push('&');
+                let _ = chars.next();
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Converts a bounded CEF [`MenuModel`] into a [`rune::PopupMenu`].
@@ -43,8 +63,9 @@ pub fn menu_model_to_popup(model: &MenuModel) -> PopupMenu {
                 if !cmd.visible {
                     continue;
                 }
-                let mut item = PopupItem::new(cmd.command_id.to_string(), cmd.label.as_str())
-                    .enabled(cmd.enabled);
+                let label = strip_win32_mnemonic(&cmd.label);
+                let mut item =
+                    PopupItem::new(cmd.command_id.to_string(), label).enabled(cmd.enabled);
                 if cmd.checked == Some(true) {
                     item = item.checked(true);
                 }
@@ -65,9 +86,9 @@ pub fn menu_model_to_popup(model: &MenuModel) -> PopupMenu {
                             if !cmd.visible {
                                 continue;
                             }
-                            let mut item =
-                                PopupItem::new(cmd.command_id.to_string(), cmd.label.as_str())
-                                    .enabled(cmd.enabled);
+                            let label = strip_win32_mnemonic(&cmd.label);
+                            let mut item = PopupItem::new(cmd.command_id.to_string(), label)
+                                .enabled(cmd.enabled);
                             if cmd.checked == Some(true) {
                                 item = item.checked(true);
                             }
@@ -79,7 +100,8 @@ pub fn menu_model_to_popup(model: &MenuModel) -> PopupMenu {
                         MenuChild::Separator { visible: false } => {}
                     }
                 }
-                menu = menu.submenu_enabled(sub.label.as_str(), sub_menu, sub.enabled);
+                let sub_label = strip_win32_mnemonic(&sub.label);
+                menu = menu.submenu_enabled(sub_label, sub_menu, sub.enabled);
             }
         }
     }
@@ -93,6 +115,7 @@ struct PendingMenu {
 
 struct InboxState {
     closed: bool,
+    dismissed_active: bool,
     pending: Option<PendingMenu>,
     active: Option<(ContextMenuRequestId, Arc<dyn ContextMenuResponseSink>)>,
     waker: Option<Waker>,
@@ -109,6 +132,7 @@ impl PendingMenuInbox {
         Arc::new(Self {
             state: Mutex::new(InboxState {
                 closed: false,
+                dismissed_active: false,
                 pending: None,
                 active: None,
                 waker: None,
@@ -131,8 +155,17 @@ impl PendingMenuInbox {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let pending = s.pending.take()?;
+        s.dismissed_active = false;
         s.active = Some((pending.presentation.request, Arc::clone(&pending.response)));
         Some((pending.presentation, pending.response))
+    }
+
+    fn take_dismissed_active(&self) -> bool {
+        let mut s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut s.dismissed_active)
     }
 
     fn clear_active_if(&self, request: ContextMenuRequestId) {
@@ -244,8 +277,16 @@ impl ContextMenuDeliverySink for LeasedMenuInbox {
             }
             return Ok(());
         }
-        if s.active.as_ref().is_some_and(|(id, _)| *id == request) {
+        let waker = if s.active.as_ref().is_some_and(|(id, _)| *id == request) {
             s.active = None;
+            s.dismissed_active = true;
+            s.waker.clone()
+        } else {
+            None
+        };
+        drop(s);
+        if let Some(w) = waker {
+            (w)();
         }
         Ok(())
     }
@@ -253,7 +294,7 @@ impl ContextMenuDeliverySink for LeasedMenuInbox {
 
 fn default_context_limits() -> MenuContextLimits {
     MenuContextLimits {
-        max_frame_id_bytes: NonZeroUsize::new(256).expect("non-zero"),
+        max_frame_id_bytes: NonZeroUsize::new(512).expect("non-zero"),
         max_text_bytes: NonZeroUsize::new(16 * 1024).expect("non-zero"),
         max_suggestions: NonZeroUsize::new(32).expect("non-zero"),
         max_total_bytes: NonZeroUsize::new(64 * 1024).expect("non-zero"),
@@ -279,10 +320,9 @@ impl RuneMenuPresenter {
             inner: Arc::clone(&inbox),
             lease,
         });
-        let win32_host = if mode == ContextMenuMode::Win32Native {
-            Win32ContextMenuHost::new().ok()
-        } else {
-            None
+        let win32_host = match mode {
+            ContextMenuMode::Win32Native => Win32ContextMenuHost::new().ok(),
+            ContextMenuMode::RunePopup | ContextMenuMode::CefNative => None,
         };
         Ok(Self {
             mode,
@@ -328,6 +368,9 @@ impl RuneMenuPresenter {
     /// Marks the presenter eligible only when the host view is visible and focused.
     pub fn set_visible(&mut self, visible: bool) {
         if !visible {
+            if let Some(host) = &self.win32_host {
+                host.cancel(None);
+            }
             let _ = self.lease_owner.invalidate();
         }
     }
@@ -340,6 +383,11 @@ impl RuneMenuPresenter {
         scale: f32,
         owner_hwnd: Option<NonZeroUsize>,
     ) {
+        if self.inbox.take_dismissed_active()
+            && let Some(host) = &self.win32_host
+        {
+            host.cancel(None);
+        }
         let Some((presentation, response)) = self.inbox.take_pending() else {
             return;
         };
@@ -588,5 +636,183 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(replies.as_slice(), &[(req_id, ContextMenuResponse::Cancel)]);
+    }
+
+    #[test]
+    fn strip_win32_mnemonic_removes_accelerators_and_unescapes_ampersand() {
+        assert_eq!(strip_win32_mnemonic("&Back"), "Back");
+        assert_eq!(strip_win32_mnemonic("&Forward"), "Forward");
+        assert_eq!(strip_win32_mnemonic("A && &B"), "A & B");
+        assert_eq!(strip_win32_mnemonic("Reload"), "Reload");
+    }
+
+    #[test]
+    fn win32_native_uses_win32_host_and_cancels_pending_on_retire() {
+        let browser = test_browser_id();
+        let binding = WindowBinding { browser, window: 1 };
+        let presenter = RuneMenuPresenter::new(binding, ContextMenuMode::Win32Native)
+            .expect("create presenter");
+        assert!(presenter.win32_host.is_some());
+
+        let target = presenter.target();
+        let stamp = target.delivery.capture().expect("capture stamp");
+        let sink = Arc::new(RecordingSink {
+            replies: Mutex::new(Vec::new()),
+        });
+        let sink_trait: Arc<dyn ContextMenuResponseSink> = sink.clone();
+        let req_id = ContextMenuRequestId {
+            browser,
+            sequence: 7,
+        };
+        let presentation = MenuPresentation {
+            request: req_id,
+            model: MenuModel {
+                x: 12,
+                y: 24,
+                entries: vec![MenuItem::Command(MenuCommand {
+                    command_id: 100,
+                    label: "Back".to_owned(),
+                    enabled: true,
+                    visible: true,
+                    checked: None,
+                    radio_group: None,
+                })],
+            },
+            context: Arc::new(MenuContext {
+                binding,
+                binding_revision: stamp.revision(),
+                x: 12,
+                y: 24,
+                frame_id: "main".to_owned(),
+                selection: String::new(),
+                misspelled_word: String::new(),
+                dictionary_suggestions: Vec::new(),
+            }),
+        };
+
+        target
+            .delivery
+            .publish(presentation, sink_trait, stamp)
+            .expect("publish");
+
+        drop(presenter);
+
+        let replies = sink
+            .replies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(replies.as_slice(), &[(req_id, ContextMenuResponse::Cancel)]);
+    }
+
+    #[test]
+    fn win32_native_set_visible_false_invalidates_lease_and_dismiss_clears_active() {
+        let browser = test_browser_id();
+        let binding = WindowBinding { browser, window: 1 };
+        let mut presenter = RuneMenuPresenter::new(binding, ContextMenuMode::Win32Native)
+            .expect("create presenter");
+        let target = presenter.target();
+        let stamp = target.delivery.capture().expect("capture stamp");
+
+        presenter.set_visible(false);
+
+        let sink = Arc::new(RecordingSink {
+            replies: Mutex::new(Vec::new()),
+        });
+        let sink_trait: Arc<dyn ContextMenuResponseSink> = sink.clone();
+        let req_id = ContextMenuRequestId {
+            browser,
+            sequence: 9,
+        };
+        let presentation = MenuPresentation {
+            request: req_id,
+            model: MenuModel {
+                x: 0,
+                y: 0,
+                entries: vec![],
+            },
+            context: Arc::new(MenuContext {
+                binding,
+                binding_revision: stamp.revision(),
+                x: 0,
+                y: 0,
+                frame_id: "main".to_owned(),
+                selection: String::new(),
+                misspelled_word: String::new(),
+                dictionary_suggestions: Vec::new(),
+            }),
+        };
+
+        let err = target
+            .delivery
+            .publish(presentation, sink_trait, stamp)
+            .expect_err("stale stamp should be rejected after set_visible(false)");
+        assert_eq!(err, MenuDeliveryError::Stale);
+    }
+
+    #[test]
+    fn menu_model_preserves_submenus_checks_and_radios() {
+        let model = MenuModel {
+            x: 0,
+            y: 0,
+            entries: vec![
+                MenuItem::Command(MenuCommand {
+                    command_id: 1,
+                    label: "Checked".to_owned(),
+                    enabled: true,
+                    visible: true,
+                    checked: Some(true),
+                    radio_group: None,
+                }),
+                MenuItem::Command(MenuCommand {
+                    command_id: 2,
+                    label: "Radio A".to_owned(),
+                    enabled: true,
+                    visible: true,
+                    checked: Some(true),
+                    radio_group: Some(4),
+                }),
+                MenuItem::Submenu(MenuSubmenu {
+                    label: "Nested".to_owned(),
+                    enabled: true,
+                    visible: true,
+                    entries: vec![MenuChild::Command(MenuCommand {
+                        command_id: 31,
+                        label: "Child".to_owned(),
+                        enabled: true,
+                        visible: true,
+                        checked: Some(false),
+                        radio_group: None,
+                    })],
+                }),
+            ],
+        };
+
+        let popup = menu_model_to_popup(&model);
+        let entries = popup.entries();
+        assert_eq!(entries.len(), 3);
+        assert!(matches!(
+            &entries[0],
+            PopupEntry::Item(i) if i.id() == "1" && i.is_checked()
+        ));
+        assert!(matches!(
+            &entries[1],
+            PopupEntry::Item(i) if i.id() == "2" && i.is_checked()
+        ));
+        assert!(matches!(
+            &entries[2],
+            PopupEntry::Submenu { title, menu, .. }
+                if title == "Nested"
+                    && matches!(&menu.entries()[0], PopupEntry::Item(i) if i.id() == "31")
+        ));
+    }
+
+    #[test]
+    fn default_context_menu_mode_is_cef_native() {
+        assert_eq!(ContextMenuMode::default(), ContextMenuMode::CefNative);
+        let browser = test_browser_id();
+        let binding = WindowBinding { browser, window: 1 };
+        let presenter =
+            RuneMenuPresenter::new(binding, ContextMenuMode::default()).expect("create presenter");
+        assert!(presenter.win32_host.is_none());
     }
 }

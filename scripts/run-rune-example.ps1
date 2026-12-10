@@ -3,7 +3,7 @@ param(
     [ValidateSet('Threaded', 'Integrated')][string]$Mode = 'Threaded',
     [ValidateSet('D3d11', 'Software', 'Auto')][string]$Backend = 'D3d11',
     [switch]$NativeHwnd,
-    [ValidateSet('Rune', 'Win32', 'Cef')][string]$ContextMenu = 'Rune',
+    [ValidateSet('Rune', 'Win32', 'Cef')][string]$ContextMenu = 'Cef',
     [string]$Url = '',
     [ValidateRange(0, 60)][int]$SmokeSeconds = 0,
     [switch]$VerifyTests,
@@ -30,11 +30,7 @@ try {
     Import-MsvcEnvironment
     Set-Utf8CompilerFlag
 
-    if ([string]::IsNullOrWhiteSpace($CefPath)) {
-        if ($env:CEF_PATH) { $CefPath = $env:CEF_PATH }
-        else { $CefPath = Join-Path $PocRoot ".cef\${PocCefVersion}_windows_x86_64" }
-    }
-    $cef = Resolve-CefPath ([IO.Path]::GetFullPath($CefPath))
+    $cef = Ensure-CefSdk $CefPath
     $target = if (-not [string]::IsNullOrWhiteSpace($TargetDir)) {
         Resolve-TargetDir $TargetDir
     } elseif (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {

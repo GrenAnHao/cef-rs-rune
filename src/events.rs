@@ -8,6 +8,7 @@ use cef_rs_core::{
     find::FindStatus,
     host_capabilities::PopupRequest,
     js_bridge::{EvalOutcome, EvalRequestId},
+    outbound_drag::{DragOperationMask, OutboundDragStart},
     ports::{BrowserEvent, PolicyAction, RequestId},
 };
 
@@ -133,6 +134,8 @@ pub(crate) struct UxEventBatch {
     pub shortcuts: Vec<ShortcutId>,
     pub close_cancelled: bool,
     pub draggable_regions_changed: bool,
+    pub outbound_drag_starts: Vec<OutboundDragStart>,
+    pub outbound_drag_cursor: Option<DragOperationMask>,
 }
 
 /// Dispatches non-surface [`BrowserEvent`]s into [`BrowserUxState`] and
@@ -226,6 +229,12 @@ pub(crate) fn apply_ux_event(
         }
         BrowserEvent::BeforeUnloadRequested { request, is_reload } => {
             *pending_before_unload = Some(BeforeUnloadPrompt { request, is_reload });
+        }
+        BrowserEvent::StartOutboundDrag(start) => {
+            batch.outbound_drag_starts.push(start);
+        }
+        BrowserEvent::OutboundDragCursorChanged(op) => {
+            batch.outbound_drag_cursor = Some(op);
         }
         _ => {}
     }
@@ -344,5 +353,43 @@ mod tests {
         assert_eq!(ux.draggable_regions.len(), 1);
         assert!(batch.close_cancelled);
         assert_eq!(pending, None);
+    }
+
+    #[test]
+    fn apply_ux_event_captures_outbound_drag_start_and_cursor() {
+        use cef_rs_core::outbound_drag::{
+            DRAG_OP_COPY, DRAG_OP_MOVE, DragSessionId, DraggedPayload,
+        };
+
+        let b = BrowserId::new(RuntimeGeneration::new(1), 2);
+        let mut ux = BrowserUxState::default();
+        let mut pending = None;
+        let mut batch = UxEventBatch::default();
+
+        let start = OutboundDragStart {
+            drag_id: DragSessionId {
+                browser: b,
+                sequence: 7,
+            },
+            payload: DraggedPayload::bounded(Some("drag me"), None, None, Vec::new()),
+            allowed_ops: DragOperationMask(DRAG_OP_COPY | DRAG_OP_MOVE),
+            x: 24,
+            y: 48,
+        };
+        apply_ux_event(
+            &mut ux,
+            &mut pending,
+            &mut batch,
+            BrowserEvent::StartOutboundDrag(start.clone()),
+        );
+        apply_ux_event(
+            &mut ux,
+            &mut pending,
+            &mut batch,
+            BrowserEvent::OutboundDragCursorChanged(DragOperationMask::MOVE),
+        );
+
+        assert_eq!(batch.outbound_drag_starts, vec![start]);
+        assert_eq!(batch.outbound_drag_cursor, Some(DragOperationMask::MOVE));
     }
 }

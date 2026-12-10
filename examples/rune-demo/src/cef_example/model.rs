@@ -153,11 +153,13 @@ impl ExampleConfig {
             .as_ref()
             .and_then(|v| v.to_str())
         {
-            None | Some("rune" | "Rune" | "true") => ContextMenuMode::RunePopup,
+            None | Some("cef" | "Cef" | "native" | "Native" | "false") => {
+                ContextMenuMode::CefNative
+            }
             Some("win32" | "Win32") => ContextMenuMode::Win32Native,
-            Some("cef" | "Cef" | "false") => ContextMenuMode::CefNative,
+            Some("rune" | "Rune" | "true") => ContextMenuMode::RunePopup,
             Some(_) => {
-                return Err("--context-menu must be rune, win32, cef, true, or false".into());
+                return Err("--context-menu must be cef, win32, rune, true, or false".into());
             }
         };
         let initial_url = values
@@ -220,7 +222,7 @@ impl ExampleConfig {
     }
 }
 
-pub const STANDALONE_USAGE: &str = "rune-cef-example [--bundle <dir>] [--helper <exe>] [--cache-root <dir>] [--mode Threaded|Integrated] [--backend D3d11|Software|Auto] [--host-mode osr|native-hwnd] [--context-menu rune|win32|cef|true|false] [--url <url>] [--smoke-ms 100..60000] [--verify-tests true|false] [--shot-out <path>]";
+pub const STANDALONE_USAGE: &str = "rune-cef-example [--bundle <dir>] [--helper <exe>] [--cache-root <dir>] [--mode Threaded|Integrated] [--backend D3d11|Software|Auto] [--host-mode osr|native-hwnd] [--context-menu cef|win32|rune|true|false] [--url <url>] [--smoke-ms 100..60000] [--verify-tests true|false] [--shot-out <path>]";
 
 fn default_cache_root(bundle: &Path) -> PathBuf {
     let cargo_root = PathBuf::from(r"E:\cargo-target\cef-rs-rune\tmp");
@@ -1604,8 +1606,14 @@ mod tests {
         assert_eq!(cfg.mode, ThreadMode::Threaded);
         assert_eq!(cfg.backend, RenderPreference::D3d11Required);
         assert_eq!(cfg.host_mode, ExampleHostMode::Osr);
-        assert_eq!(cfg.context_menu_mode, ContextMenuMode::RunePopup);
+        assert_eq!(cfg.context_menu_mode, ContextMenuMode::CefNative);
         assert!(cfg.smoke.is_none());
+
+        let rune_cfg =
+            ExampleConfig::parse_standalone_args([OsString::from("--context-menu"), "rune".into()])
+                .unwrap()
+                .unwrap();
+        assert_eq!(rune_cfg.context_menu_mode, ContextMenuMode::RunePopup);
 
         let custom = ExampleConfig::parse_standalone_args([
             OsString::from("--mode"),

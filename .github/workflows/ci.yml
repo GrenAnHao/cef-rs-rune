@@ -23,6 +23,8 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
+      - run: python3 -B scripts/lint-invariants.py --check-docs
+      - run: python3 -B scripts/selftest/test-lint-invariants.py
 
   windows-msvc:
     name: Windows x64 MSVC Checks & Unit Tests
@@ -73,6 +75,8 @@ jobs:
           cargo test --locked --target x86_64-pc-windows-msvc -p cef-rs-rune --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --target x86_64-pc-windows-msvc -p cef-rs-rune-examples --bin rune-cef-example
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --target x86_64-pc-windows-msvc -p cef-rs-rune-playground
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --locked --target x86_64-pc-windows-msvc -p cef-rs-rune-helper --bin cef-rs-helper
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -4,6 +4,8 @@ members = [
     ".",
     "helper",
     "examples/rune-demo",
+    "examples/event-playground",
+    "examples/simple",
 ]
 default-members = [
     ".",
@@ -15,9 +17,9 @@ cef-rs-core = { git = "https://github.com/GrenAnHao/cef-rs-component", rev = "9d
 cef-rs-runtime = { git = "https://github.com/GrenAnHao/cef-rs-component", rev = "9ddc3a795b8c83d312053d1353505978834a5c75" }
 cef-rs-ui = { git = "https://github.com/GrenAnHao/cef-rs-component", rev = "9ddc3a795b8c83d312053d1353505978834a5c75" }
 cef-rs-component = { git = "https://github.com/GrenAnHao/cef-rs-component", rev = "9ddc3a795b8c83d312053d1353505978834a5c75" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "579565039d2920c60641f24608928ddd0286ee68" }
-rune-core = { git = "https://github.com/anomalyco/rune", rev = "579565039d2920c60641f24608928ddd0286ee68" }
-rune-media = { git = "https://github.com/anomalyco/rune", rev = "579565039d2920c60641f24608928ddd0286ee68" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "ad96031c446920414335fa83d6bab767a2e0927b" }
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "ad96031c446920414335fa83d6bab767a2e0927b" }
+rune-media = { git = "https://github.com/anomalyco/rune", rev = "ad96031c446920414335fa83d6bab767a2e0927b" }
 
 [package]
 name = "cef-rs-rune"
@@ -42,15 +44,11 @@ raw-window-handle = "0.6"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "579565039d2920c60641f24608928ddd0286ee68" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "579565039d2920c60641f24608928ddd0286ee68" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "579565039d2920c60641f24608928ddd0286ee68" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "579565039d2920c60641f24608928ddd0286ee68" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "579565039d2920c60641f24608928ddd0286ee68" }
-accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "579565039d2920c60641f24608928ddd0286ee68" }
-accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "579565039d2920c60641f24608928ddd0286ee68" }
-accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "579565039d2920c60641f24608928ddd0286ee68" }
-accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "579565039d2920c60641f24608928ddd0286ee68" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "ad96031c446920414335fa83d6bab767a2e0927b" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "ad96031c446920414335fa83d6bab767a2e0927b" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "ad96031c446920414335fa83d6bab767a2e0927b" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "ad96031c446920414335fa83d6bab767a2e0927b" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "ad96031c446920414335fa83d6bab767a2e0927b" }
 
 [profile.dev]
 opt-level = 1

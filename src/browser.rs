@@ -5,7 +5,9 @@
 //! file drops, zoom, Find-in-Page, View-Source, JS evaluation/repository, and
 //! beforeunload handling into Rune's declarative `El` tree.
 
-use std::{cell::RefCell, num::NonZeroUsize, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::RefCell, num::NonZeroUsize, path::PathBuf, rc::Rc, rc::Weak, sync::Arc, time::Duration,
+};
 
 use cef_rs_core::{
     contracts::{
@@ -15,9 +17,13 @@ use cef_rs_core::{
     file_drop::FileDropPaths,
     find::FindOperationId,
     host_capabilities::{PopupFilter, PopupPolicy, PreKeyFilter},
+    ime::ImeSnapshot,
+    inbound_drag::InboundDragCommand,
     input::{InputKind, InputResetReason, MAX_INPUT_TEXT_UTF16, MouseButton, Utf16Range},
     js_bridge::{EvalRequestId, JsFrameScope},
     keymap::ScrollWheelAccumulator,
+    menu::NativeContextMenuSlot,
+    outbound_drag::{DragOperationMask, DragSessionId},
     ports::{
         BrowserCommand, BrowserEvent, BrowserHandle, CloseMode, CloseTicket, CommandId,
         EngineError, OwnedFrame, RequestId, WindowBinding,
@@ -26,7 +32,7 @@ use cef_rs_core::{
 use cef_rs_runtime::{
     FrameTextKind, RuntimeBrowserBridge, attachment::BrowserAttachment, runtime::Runtime,
 };
-use cef_rs_ui::{SurfacePipeline, ime_geometry::composition_anchor};
+use cef_rs_ui::{OutboundDragState, SurfacePipeline, ime_geometry::composition_anchor};
 use rune::{
     Align, El, Ime, MagnifyEvent, Phase, PointerButton, PointerEvent, SurfaceFit, Tx, Waker,
     WheelEvent, el,
@@ -45,6 +51,7 @@ use crate::{
     js_repository::JsObjectRepository,
     keymap::{key_event_to_cef_inputs, mouse_modifiers_from_rune},
     menu::{ContextMenuMode, RuneMenuPresenter},
+    ole_drag::{self, OleDropEndpoint, OutboundDragTask},
     surface::{RuneSurfaceStats, RuneSurfaceTarget},
 };
 
@@ -182,6 +189,7 @@ struct BrowserInner {
     target: RuneSurfaceTarget,
     bridge: Option<RuntimeBrowserBridge>,
     menu: Option<RuneMenuPresenter>,
+    native_context_menu: NativeContextMenuSlot,
     ux: BrowserUxState,
     find_state: FindUiState,
     source_state: SourceViewState,
@@ -194,14 +202,103 @@ struct BrowserInner {
     scale: f32,
     sync: PendingGeometrySync,
     last_hover_dip: [f32; 2],
+    ime_caret: ImeCaretTracker,
     composition: Option<String>,
     composition_selection: std::ops::Range<usize>,
     drag_paths: Vec<PathBuf>,
     drag_active: bool,
+    deferred_ux_events: Vec<BrowserEvent>,
+    outbound_drag: OutboundDragState,
+    self_drag_cursor_seen: bool,
+    ole_registration_id: Option<u64>,
     rotation_angle_deg: f32,
     surface_opacity: f32,
     visible: bool,
     closed: bool,
+}
+
+impl Drop for BrowserInner {
+    fn drop(&mut self) {
+        if let (Some(hwnd), Some(reg_id)) = (self.owner_hwnd, self.ole_registration_id.take()) {
+            ole_drag::unregister_drop_endpoint(hwnd, reg_id);
+        }
+    }
+}
+
+struct BrowserOleEndpoint(Weak<RefCell<BrowserInner>>);
+
+impl OleDropEndpoint for BrowserOleEndpoint {
+    fn is_visible_and_live(&self) -> bool {
+        self.0.upgrade().is_some_and(|rc| {
+            rc.try_borrow().is_ok_and(|inner| {
+                !inner.closed && inner.visible && inner.pipeline.token().is_live()
+            })
+        })
+    }
+
+    fn view_rect_dip(&self) -> [f32; 4] {
+        self.0
+            .upgrade()
+            .and_then(|rc| rc.try_borrow().ok().map(|inner| inner.view_rect_dip))
+            .unwrap_or([0.0; 4])
+    }
+
+    fn is_self_outbound_drag_active(&self) -> bool {
+        self.0.upgrade().is_some_and(|rc| {
+            rc.try_borrow()
+                .is_ok_and(|inner| inner.outbound_drag.is_active())
+        })
+    }
+
+    fn pump_self_drag_cursor(&self) -> Option<DragOperationMask> {
+        let rc = self.0.upgrade()?;
+        let mut inner = rc.try_borrow_mut().ok()?;
+        let events = inner.pipeline.handle().take_ux_events();
+        for ev in events {
+            match ev {
+                BrowserEvent::OutboundDragCursorChanged(op) => {
+                    inner.self_drag_cursor_seen = true;
+                    inner.outbound_drag.update_cursor(op);
+                }
+                other => inner.deferred_ux_events.push(other),
+            }
+        }
+        if inner.self_drag_cursor_seen {
+            inner.outbound_drag.last_cursor()
+        } else {
+            None
+        }
+    }
+
+    fn drag_target_operation(&self) -> DragOperationMask {
+        let Some(rc) = self.0.upgrade() else {
+            return DragOperationMask::NONE;
+        };
+        let Ok(inner) = rc.try_borrow() else {
+            return DragOperationMask::NONE;
+        };
+        if inner.closed || !inner.pipeline.token().is_live() {
+            return DragOperationMask::NONE;
+        }
+        inner.pipeline.handle().drag_target_operation()
+    }
+
+    fn submit_drag_target(&self, cmd: InboundDragCommand) -> bool {
+        let Some(rc) = self.0.upgrade() else {
+            return false;
+        };
+        let Ok(inner) = rc.try_borrow() else {
+            return false;
+        };
+        if inner.closed || !inner.pipeline.token().is_live() {
+            return false;
+        }
+        inner
+            .pipeline
+            .handle()
+            .submit(BrowserCommand::DragTarget(cmd))
+            .is_ok()
+    }
 }
 
 impl BrowserInner {
@@ -232,6 +329,7 @@ impl CefRuneBrowser {
     pub fn new(attachment: BrowserAttachment, window_id: u64, menu_mode: ContextMenuMode) -> Self {
         let browser_id = attachment.browser();
         let bridge = attachment.runtime_bridge().cloned();
+        let native_context_menu = attachment.native_context_menu().clone();
         let pipeline = SurfacePipeline::new(attachment, window_id);
         let nav = pipeline.handle().snapshot().navigation;
         let mut ux = BrowserUxState::default();
@@ -254,6 +352,7 @@ impl CefRuneBrowser {
                 target,
                 bridge,
                 menu,
+                native_context_menu,
                 ux,
                 find_state: FindUiState::default(),
                 source_state: SourceViewState::default(),
@@ -266,10 +365,15 @@ impl CefRuneBrowser {
                 scale: 1.0,
                 sync: PendingGeometrySync::default(),
                 last_hover_dip: [0.0, 0.0],
+                ime_caret: ImeCaretTracker::default(),
                 composition: None,
                 composition_selection: 0..0,
                 drag_paths: Vec::new(),
                 drag_active: false,
+                deferred_ux_events: Vec::new(),
+                outbound_drag: OutboundDragState::new(),
+                self_drag_cursor_seen: false,
+                ole_registration_id: None,
                 rotation_angle_deg: 0.0,
                 surface_opacity: 1.0,
                 visible: true,
@@ -278,9 +382,53 @@ impl CefRuneBrowser {
         }
     }
 
-    /// Associates the owning Win32 top-level window handle (used by `Win32Native` context menus).
+    /// Associates the owning Win32 top-level window handle (used by native context menus and OLE drag).
     pub fn set_owner_hwnd(&self, hwnd: Option<NonZeroUsize>) {
-        self.inner.borrow_mut().owner_hwnd = hwnd;
+        let (prev_hwnd, prev_id, should_register) = {
+            let mut inner = self.inner.borrow_mut();
+            if inner.owner_hwnd == hwnd && (hwnd.is_none() || inner.ole_registration_id.is_some()) {
+                return;
+            }
+            let prev = (inner.owner_hwnd, inner.ole_registration_id.take());
+            inner.owner_hwnd = hwnd;
+            let reg = !inner.closed && hwnd.is_some();
+            (prev.0, prev.1, reg)
+        };
+        if let (Some(old_hwnd), Some(old_id)) = (prev_hwnd, prev_id) {
+            ole_drag::unregister_drop_endpoint(old_hwnd, old_id);
+        }
+        if should_register && let Some(target_hwnd) = hwnd {
+            let endpoint = Rc::new(BrowserOleEndpoint(Rc::downgrade(&self.inner)));
+            let reg_id = ole_drag::register_drop_endpoint(target_hwnd, endpoint);
+            let mut inner = self.inner.borrow_mut();
+            if inner.owner_hwnd == Some(target_hwnd) && !inner.closed {
+                inner.ole_registration_id = Some(reg_id);
+            } else {
+                drop(inner);
+                ole_drag::unregister_drop_endpoint(target_hwnd, reg_id);
+            }
+        }
+    }
+
+    fn finish_outbound_drag_from_ole(
+        weak: &Weak<RefCell<BrowserInner>>,
+        drag_id: DragSessionId,
+        x: i32,
+        y: i32,
+        op: DragOperationMask,
+        _allow_drop: bool,
+    ) {
+        let Some(rc) = weak.upgrade() else {
+            return;
+        };
+        let mut inner = rc.borrow_mut();
+        inner.self_drag_cursor_seen = false;
+        if let Some(finish) = inner.outbound_drag.finish_in_flight(drag_id, x, y, op) {
+            let _ = inner
+                .pipeline
+                .handle()
+                .submit(BrowserCommand::FinishOutboundDrag(finish));
+        }
     }
 
     /// Binds Rune's window [`Waker`] to view/popup surfaces and context menu inbox.
@@ -320,6 +468,7 @@ impl CefRuneBrowser {
             mut callbacks,
             mut menu,
             view_origin,
+            view_size,
             scale,
             owner_hwnd,
             batch,
@@ -328,6 +477,7 @@ impl CefRuneBrowser {
             eval_cbs,
             before_unload_cb,
             needs_sync_wake,
+            pending_outbound,
         ) = {
             let Ok(mut inner) = self.inner.try_borrow_mut() else {
                 return summary;
@@ -357,7 +507,8 @@ impl CefRuneBrowser {
             }
 
             let mut batch = UxEventBatch::default();
-            let ux_events = inner.pipeline.handle().take_ux_events();
+            let mut ux_events = std::mem::take(&mut inner.deferred_ux_events);
+            ux_events.extend(inner.pipeline.handle().take_ux_events());
             for ev in ux_events {
                 inner.async_ops.on_browser_event(&ev);
                 if matches!(ev, BrowserEvent::Closed) {
@@ -370,6 +521,19 @@ impl CefRuneBrowser {
                     ev,
                 );
                 summary.ux_changed = true;
+            }
+            for start in batch.outbound_drag_starts.drain(..) {
+                if let Some(displaced) = inner.outbound_drag.enqueue(start) {
+                    let _ = inner
+                        .pipeline
+                        .handle()
+                        .submit(BrowserCommand::FinishOutboundDrag(displaced));
+                }
+                inner.self_drag_cursor_seen = false;
+            }
+            if let Some(op) = batch.outbound_drag_cursor.take() {
+                inner.self_drag_cursor_seen = true;
+                inner.outbound_drag.update_cursor(op);
             }
             summary.popup_requested = batch.popups.clone();
             summary.shortcuts_triggered = batch.shortcuts.clone();
@@ -398,6 +562,29 @@ impl CefRuneBrowser {
             summary.js_messages = js_msgs.clone();
             summary.eval_completed = eval_cbs.clone();
 
+            let ime_snap = inner.pipeline.handle().ime_snapshot().ok();
+            if inner.ime_caret.observe_revision(ime_snap.as_ref()) {
+                let input_epoch = inner
+                    .pipeline
+                    .handle()
+                    .input_snapshot()
+                    .ok()
+                    .map(|s| s.epoch);
+                let view_size = [inner.view_rect_dip[2], inner.view_rect_dip[3]];
+                let comp = inner.composition.clone();
+                let sel = inner.composition_selection.clone();
+                let browser_id = inner.browser_id;
+                inner.ime_caret.resolve_caret_dip(
+                    comp.as_deref(),
+                    sel,
+                    ime_snap.as_ref(),
+                    browser_id,
+                    input_epoch,
+                    view_size,
+                );
+                summary.ux_changed = true;
+            }
+
             let before_unload_cb = if summary.ux_changed {
                 inner.pending_before_unload
             } else {
@@ -407,16 +594,23 @@ impl CefRuneBrowser {
             let callbacks = std::mem::take(&mut inner.callbacks);
             let menu = inner.menu.take();
             let view_origin = [inner.view_rect_dip[0], inner.view_rect_dip[1]];
+            let view_size = [inner.view_rect_dip[2], inner.view_rect_dip[3]];
             let scale = inner.scale;
             let owner_hwnd = inner.owner_hwnd;
             let draggable_regions = inner.ux.draggable_regions.clone();
             let needs_sync_wake =
                 !inner.closed && inner.pipeline.token().is_live() && inner.sync.has_pending();
+            let pending_outbound = if !inner.closed && inner.pipeline.token().is_live() {
+                inner.outbound_drag.take_pending()
+            } else {
+                None
+            };
 
             (
                 callbacks,
                 menu,
                 view_origin,
+                view_size,
                 scale,
                 owner_hwnd,
                 batch,
@@ -425,8 +619,30 @@ impl CefRuneBrowser {
                 eval_cbs,
                 before_unload_cb,
                 needs_sync_wake,
+                pending_outbound,
             )
         };
+
+        if let Some(start) = pending_outbound {
+            let weak_inner = Rc::downgrade(&self.inner);
+            ole_drag::schedule_outbound_drag(OutboundDragTask {
+                owner_hwnd,
+                scale,
+                view_origin_dip: view_origin,
+                view_size_dip: view_size,
+                start,
+                on_complete: Box::new(move |drag_id, x, y, op, allow_drop| {
+                    CefRuneBrowser::finish_outbound_drag_from_ole(
+                        &weak_inner,
+                        drag_id,
+                        x,
+                        y,
+                        op,
+                        allow_drop,
+                    );
+                }),
+            });
+        }
 
         invoke_ux_callbacks(
             &mut callbacks,
@@ -459,13 +675,13 @@ impl CefRuneBrowser {
     #[must_use]
     pub fn el<S: 'static>(&self, key: impl Into<String>) -> El {
         let key_str = key.into();
-        let inner = self.inner.borrow();
+        let mut inner = self.inner.borrow_mut();
         let cursor = rune_cursor_for(inner.ux.cursor);
         let view_surface = inner.target.view_surface().clone();
         let popup_surface = inner.target.popup_surface().clone();
         let stats = inner.target.stats();
         let focused = inner.ux.focused;
-        let ime_caret = compute_ime_caret_dip(&inner);
+        let ime_caret = compute_ime_caret_dip(&mut inner);
         let rotation_angle_deg = inner.rotation_angle_deg;
         let surface_opacity = inner.surface_opacity;
         drop(inner);
@@ -483,6 +699,7 @@ impl CefRuneBrowser {
         let inner_focus_lost = Rc::clone(&self.inner);
         let inner_key_down = Rc::clone(&self.inner);
         let inner_key_up = Rc::clone(&self.inner);
+        let inner_accepts = Rc::clone(&self.inner);
         let inner_drop_hover = Rc::clone(&self.inner);
         let inner_drop_move = Rc::clone(&self.inner);
         let inner_drop_files = Rc::clone(&self.inner);
@@ -502,6 +719,7 @@ impl CefRuneBrowser {
                 let scale = tx.scale().max(0.5);
                 inner.view_rect_dip = rect;
                 inner.scale = scale;
+                inner.ime_caret.clamp_to_viewport(rect[2], rect[3]);
                 inner.sync.set_layout(rect, scale);
                 let _ = inner.sync_geometry();
                 if inner.sync.has_pending() {
@@ -544,10 +762,19 @@ impl CefRuneBrowser {
                 let mods = mouse_modifiers_from_rune(tx.mods());
                 let win_id = inner.window_id;
                 let click_count = drag.clicks.clamp(1, 3) as u8;
+                let outbound_active =
+                    inner.outbound_drag.is_active() || ole_drag::is_outbound_drag_in_progress();
                 match drag.phase {
                     Phase::Down => {
                         tx.focus(key_focus.clone(), false);
                         inner.ux.focused = true;
+                        if btn == MouseButton::Left {
+                            let view_w = inner.view_rect_dip[2];
+                            let view_h = inner.view_rect_dip[3];
+                            inner
+                                .ime_caret
+                                .note_click_local(drag.x, drag.y, view_w, view_h);
+                        }
                         let _ = inner
                             .pipeline
                             .handle()
@@ -569,6 +796,9 @@ impl CefRuneBrowser {
                         );
                     }
                     Phase::Move => {
+                        if outbound_active {
+                            return;
+                        }
                         inner.last_hover_dip = [drag.x, drag.y];
                         let handle = inner.pipeline.handle().clone();
                         let _ = inner
@@ -577,7 +807,13 @@ impl CefRuneBrowser {
                             .submit_mouse_move_fast(&handle, x, y, false, mods);
                     }
                     Phase::Up => {
+                        if outbound_active {
+                            return;
+                        }
                         if drag.cancelled() {
+                            if native_context_menu_suppresses_blur(&inner.native_context_menu) {
+                                return;
+                            }
                             let _ = inner
                                 .pipeline
                                 .handle()
@@ -604,6 +840,9 @@ impl CefRuneBrowser {
             })
             .on_pointer_move_local::<S>(move |_s, p: PointerEvent, tx| {
                 let mut inner = inner_move.borrow_mut();
+                if inner.outbound_drag.is_active() || ole_drag::is_outbound_drag_in_progress() {
+                    return;
+                }
                 inner.last_hover_dip = [p.x, p.y];
                 let (x, y) =
                     clamp_local_point(p.x, p.y, inner.view_rect_dip[2], inner.view_rect_dip[3]);
@@ -617,6 +856,9 @@ impl CefRuneBrowser {
             .on_hover_change::<S>(move |_s, inside, tx| {
                 if !inside {
                     let mut inner = inner_hover.borrow_mut();
+                    if inner.native_context_menu.is_open() {
+                        return;
+                    }
                     let [hx, hy] = inner.last_hover_dip;
                     let (x, y) =
                         clamp_local_point(hx, hy, inner.view_rect_dip[2], inner.view_rect_dip[3]);
@@ -684,6 +926,9 @@ impl CefRuneBrowser {
             })
             .on_focus_change_any(move |focused, _tx| {
                 let mut inner = inner_focus.borrow_mut();
+                if !focused && native_context_menu_suppresses_blur(&inner.native_context_menu) {
+                    return;
+                }
                 inner.ux.focused = focused;
                 let _ = inner
                     .pipeline
@@ -703,6 +948,9 @@ impl CefRuneBrowser {
             })
             .on_focus_lost::<S>(move |_s, _tx| {
                 let mut inner = inner_focus_lost.borrow_mut();
+                if native_context_menu_suppresses_blur(&inner.native_context_menu) {
+                    return;
+                }
                 inner.ux.focused = false;
                 let _ = inner
                     .pipeline
@@ -766,7 +1014,17 @@ impl CefRuneBrowser {
                 }
                 true
             })
-            .accepts_drag::<S>(move |_s, paths| FileDropPaths::copy_from_slice(paths).is_ok())
+            .accepts_drag::<S>(move |_s, paths| {
+                let ok = FileDropPaths::copy_from_slice(paths).is_ok();
+                if let Ok(mut inner) = inner_accepts.try_borrow_mut() {
+                    if ok {
+                        inner.drag_paths = paths.to_vec();
+                    } else {
+                        inner.drag_paths.clear();
+                    }
+                }
+                ok
+            })
             .on_drop_hover::<S>(move |_s, over, tx| {
                 let mut inner = inner_drop_hover.borrow_mut();
                 if !over && inner.drag_active {
@@ -782,14 +1040,48 @@ impl CefRuneBrowser {
                         None,
                     );
                 } else if over {
-                    inner.drag_active = true;
                     if let Some(pt) = tx.drop_point() {
                         inner.last_hover_dip = [pt.x, pt.y];
+                    }
+                    if !inner.drag_active
+                        && !inner.drag_paths.is_empty()
+                        && let Ok(drop_paths) = FileDropPaths::copy_from_slice(&inner.drag_paths)
+                    {
+                        let [lx, ly] = inner.last_hover_dip;
+                        let (x, y) = clamp_local_point(
+                            lx,
+                            ly,
+                            inner.view_rect_dip[2],
+                            inner.view_rect_dip[3],
+                        );
+                        let mods = mouse_modifiers_from_rune(tx.mods());
+                        let win_id = inner.window_id;
+                        let handle = inner.pipeline.handle().clone();
+                        if inner
+                            .pipeline
+                            .input_mut()
+                            .submit(
+                                &handle,
+                                win_id,
+                                InputKind::FileDragEnter {
+                                    paths: drop_paths,
+                                    x,
+                                    y,
+                                    modifiers: mods,
+                                },
+                                false,
+                                None,
+                            )
+                            .is_ok()
+                        {
+                            inner.drag_active = true;
+                        }
                     }
                 }
             })
             .on_drop_move::<S>(move |_s, p, tx| {
                 let mut inner = inner_drop_move.borrow_mut();
+                inner.last_hover_dip = [p.x, p.y];
                 let (x, y) =
                     clamp_local_point(p.x, p.y, inner.view_rect_dip[2], inner.view_rect_dip[3]);
                 let mods = mouse_modifiers_from_rune(tx.mods());
@@ -819,18 +1111,20 @@ impl CefRuneBrowser {
                 let mods = mouse_modifiers_from_rune(tx.mods());
                 let win_id = inner.window_id;
                 let handle = inner.pipeline.handle().clone();
-                let _ = inner.pipeline.input_mut().submit(
-                    &handle,
-                    win_id,
-                    InputKind::FileDragEnter {
-                        paths: drop_paths,
-                        x,
-                        y,
-                        modifiers: mods,
-                    },
-                    false,
-                    None,
-                );
+                if !inner.drag_active {
+                    let _ = inner.pipeline.input_mut().submit(
+                        &handle,
+                        win_id,
+                        InputKind::FileDragEnter {
+                            paths: drop_paths,
+                            x,
+                            y,
+                            modifiers: mods,
+                        },
+                        false,
+                        None,
+                    );
+                }
                 let _ = inner.pipeline.input_mut().submit(
                     &handle,
                     win_id,
@@ -1326,6 +1620,11 @@ impl CefRuneBrowser {
             .submit(BrowserCommand::ResolveBeforeUnload { request, allow })
     }
 
+    #[must_use]
+    pub fn is_native_context_menu_open(&self) -> bool {
+        self.inner.borrow().native_context_menu.is_open()
+    }
+
     pub fn open_devtools(&self, runtime: &Runtime) -> Result<(), EngineError> {
         runtime.open_devtools(self.browser_id())
     }
@@ -1337,6 +1636,17 @@ impl CefRuneBrowser {
     pub fn retire(&self) {
         let mut inner = self.inner.borrow_mut();
         inner.closed = true;
+        for finish in inner.outbound_drag.cancel_all() {
+            let _ = inner
+                .pipeline
+                .handle()
+                .submit(BrowserCommand::FinishOutboundDrag(finish));
+        }
+        inner.self_drag_cursor_seen = false;
+        inner.deferred_ux_events.clear();
+        if let (Some(hwnd), Some(reg_id)) = (inner.owner_hwnd, inner.ole_registration_id.take()) {
+            ole_drag::unregister_drop_endpoint(hwnd, reg_id);
+        }
         inner.pipeline.retire();
         inner.target.clear_view();
         if let Some(menu) = inner.menu.as_mut() {
@@ -1380,29 +1690,120 @@ fn map_pointer_button(button: PointerButton) -> Option<MouseButton> {
     }
 }
 
-fn compute_ime_caret_dip(inner: &BrowserInner) -> [f32; 3] {
-    if let Some(comp) = &inner.composition {
-        let utf16_len = comp.encode_utf16().count();
-        if let Ok(snap) = inner.pipeline.handle().ime_snapshot()
-            && let Ok(input_snap) = inner.pipeline.handle().input_snapshot()
-            && let Some(geom) = composition_anchor(
-                &snap,
-                inner.browser_id,
-                input_snap.epoch,
-                inner.composition_selection.clone(),
-                utf16_len,
-                (
-                    inner.view_rect_dip[0],
-                    inner.view_rect_dip[1],
-                    inner.view_rect_dip[2],
-                    inner.view_rect_dip[3],
-                ),
-            )
-        {
-            return [geom.x.max(0.0), geom.y.max(0.0), geom.height.max(12.0)];
+#[derive(Clone, Debug, PartialEq)]
+struct ImeCaretTracker {
+    last_caret_dip: [f32; 3],
+    last_revision: u64,
+}
+
+impl Default for ImeCaretTracker {
+    fn default() -> Self {
+        Self {
+            last_caret_dip: [0.0, 0.0, 18.0],
+            last_revision: 0,
         }
     }
-    [0.0, 0.0, 18.0]
+}
+
+impl ImeCaretTracker {
+    fn note_click_local(&mut self, x: f32, y: f32, view_w: f32, view_h: f32) {
+        let max_x = if view_w.is_finite() {
+            (view_w - 1.0).max(0.0)
+        } else {
+            0.0
+        };
+        let max_y = if view_h.is_finite() {
+            (view_h - 18.0).max(0.0)
+        } else {
+            0.0
+        };
+        let cx = if x.is_finite() {
+            x.clamp(0.0, max_x)
+        } else {
+            0.0
+        };
+        let cy = if y.is_finite() {
+            y.clamp(0.0, max_y)
+        } else {
+            0.0
+        };
+        self.last_caret_dip = [cx, cy, 18.0];
+    }
+
+    fn clamp_to_viewport(&mut self, view_w: f32, view_h: f32) {
+        if !view_w.is_finite() || !view_h.is_finite() || view_w <= 0.0 || view_h <= 0.0 {
+            return;
+        }
+        let h = self.last_caret_dip[2].max(12.0);
+        let max_x = (view_w - 1.0).max(0.0);
+        let max_y = (view_h - h).max(0.0);
+        self.last_caret_dip[0] = self.last_caret_dip[0].clamp(0.0, max_x);
+        self.last_caret_dip[1] = self.last_caret_dip[1].clamp(0.0, max_y);
+    }
+
+    fn observe_revision(&mut self, snapshot: Option<&ImeSnapshot>) -> bool {
+        let rev = snapshot.map_or(0, |s| s.revision);
+        if rev != self.last_revision {
+            self.last_revision = rev;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn resolve_caret_dip(
+        &mut self,
+        composition: Option<&str>,
+        selection: std::ops::Range<usize>,
+        snapshot: Option<&ImeSnapshot>,
+        browser_id: BrowserId,
+        input_epoch: Option<u64>,
+        view_size_dip: [f32; 2],
+    ) -> [f32; 3] {
+        if let Some(comp) = composition {
+            let utf16_len = comp.encode_utf16().count();
+            if let Some(snap) = snapshot
+                && let Some(epoch) = input_epoch
+                && let Some(geom) = composition_anchor(
+                    snap,
+                    browser_id,
+                    epoch,
+                    selection,
+                    utf16_len,
+                    (0.0, 0.0, view_size_dip[0], view_size_dip[1]),
+                )
+            {
+                self.last_caret_dip = [geom.x.max(0.0), geom.y.max(0.0), geom.height.max(12.0)];
+            }
+        }
+        self.last_caret_dip
+    }
+}
+
+fn compute_ime_caret_dip(inner: &mut BrowserInner) -> [f32; 3] {
+    let ime_snap = inner.pipeline.handle().ime_snapshot().ok();
+    let input_epoch = inner
+        .pipeline
+        .handle()
+        .input_snapshot()
+        .ok()
+        .map(|s| s.epoch);
+    let view_size = [inner.view_rect_dip[2], inner.view_rect_dip[3]];
+    let comp = inner.composition.clone();
+    let sel = inner.composition_selection.clone();
+    let browser_id = inner.browser_id;
+    inner.ime_caret.resolve_caret_dip(
+        comp.as_deref(),
+        sel,
+        ime_snap.as_ref(),
+        browser_id,
+        input_epoch,
+        view_size,
+    )
+}
+
+fn native_context_menu_suppresses_blur(slot: &NativeContextMenuSlot) -> bool {
+    slot.was_active_within(Duration::from_millis(400))
 }
 
 #[cfg(test)]
@@ -1498,5 +1899,192 @@ mod tests {
                 y_px: 400
             }
         )));
+    }
+
+    #[test]
+    fn ime_caret_uses_local_coordinates_without_double_toolbar_offset() {
+        use cef_rs_core::{
+            contracts::RuntimeGeneration,
+            ime::{ImeRect, ImeStatus},
+        };
+
+        let browser = BrowserId::new(RuntimeGeneration::new(1), 1);
+        let mut tracker = ImeCaretTracker::default();
+        // Simulated view_rect_dip = [24.0, 78.0, 800.0, 600.0] (toolbar + sidebar offsets).
+        // resolve_caret_dip only accepts local size [800.0, 600.0] and passes (0, 0, w, h)
+        // to composition_anchor so root.child(.absolute(cx, cy)) does not double-count offsets.
+        let view_rect_dip = [24.0_f32, 78.0, 800.0, 600.0];
+        let snap = ImeSnapshot {
+            browser,
+            revision: 1,
+            observed_input_epoch: 5,
+            range: Some(Utf16Range { start: 0, end: 1 }),
+            character_bounds: vec![ImeRect {
+                x: 120,
+                y: 40,
+                width: 14,
+                height: 20,
+            }],
+            status: ImeStatus::Ready,
+        };
+
+        let caret = tracker.resolve_caret_dip(
+            Some("a"),
+            1..1,
+            Some(&snap),
+            browser,
+            Some(5),
+            [view_rect_dip[2], view_rect_dip[3]],
+        );
+        assert_eq!(caret, [134.0, 40.0, 20.0]);
+    }
+
+    #[test]
+    fn ime_caret_retains_anchor_across_click_async_transition_and_commit() {
+        use cef_rs_core::{
+            contracts::RuntimeGeneration,
+            ime::{ImeRect, ImeStatus},
+        };
+
+        let browser = BrowserId::new(RuntimeGeneration::new(1), 2);
+        let mut tracker = ImeCaretTracker::default();
+
+        // 1. Left-click inside input establishes initial local anchor away from [0, 0].
+        tracker.note_click_local(210.0, 145.0, 800.0, 600.0);
+        assert_eq!(
+            tracker.resolve_caret_dip(None, 0..0, None, browser, Some(1), [800.0, 600.0]),
+            [210.0, 145.0, 18.0]
+        );
+
+        // 2. First composition observation updates anchor to CEF character bounds.
+        let snap1 = ImeSnapshot {
+            browser,
+            revision: 1,
+            observed_input_epoch: 1,
+            range: Some(Utf16Range { start: 0, end: 2 }),
+            character_bounds: vec![
+                ImeRect {
+                    x: 210,
+                    y: 140,
+                    width: 10,
+                    height: 22,
+                },
+                ImeRect {
+                    x: 220,
+                    y: 140,
+                    width: 10,
+                    height: 22,
+                },
+            ],
+            status: ImeStatus::Ready,
+        };
+        assert_eq!(
+            tracker.resolve_caret_dip(
+                Some("ni"),
+                2..2,
+                Some(&snap1),
+                browser,
+                Some(1),
+                [800.0, 600.0]
+            ),
+            [230.0, 140.0, 22.0]
+        );
+
+        // 3. User types next pinyin letter ("nih") before CEF delivers new bounds:
+        //    length mismatch causes composition_anchor() -> None, MUST NOT jump to [0, 0].
+        assert_eq!(
+            tracker.resolve_caret_dip(
+                Some("nih"),
+                3..3,
+                Some(&snap1),
+                browser,
+                Some(1),
+                [800.0, 600.0]
+            ),
+            [230.0, 140.0, 22.0]
+        );
+
+        // 4. CEF briefly invalidates snapshot between keystrokes: MUST keep [230.0, 140.0, 22.0].
+        let invalidated = ImeSnapshot {
+            browser,
+            revision: 2,
+            observed_input_epoch: 1,
+            range: None,
+            character_bounds: Vec::new(),
+            status: ImeStatus::Unavailable,
+        };
+        assert_eq!(
+            tracker.resolve_caret_dip(
+                Some("niha"),
+                4..4,
+                Some(&invalidated),
+                browser,
+                Some(1),
+                [800.0, 600.0],
+            ),
+            [230.0, 140.0, 22.0]
+        );
+
+        // 5. Commit clears composition (None): MUST keep last anchor, never jump to [0, 0].
+        assert_eq!(
+            tracker.resolve_caret_dip(
+                None,
+                0..0,
+                Some(&invalidated),
+                browser,
+                Some(1),
+                [800.0, 600.0]
+            ),
+            [230.0, 140.0, 22.0]
+        );
+
+        // 6. Clicking a different input updates the fallback anchor cleanly.
+        tracker.note_click_local(95.0, 320.0, 800.0, 600.0);
+        assert_eq!(
+            tracker.resolve_caret_dip(None, 0..0, None, browser, Some(1), [800.0, 600.0]),
+            [95.0, 320.0, 18.0]
+        );
+    }
+
+    #[test]
+    fn ime_revision_tracker_marks_dirty_only_on_revision_change() {
+        use cef_rs_core::{contracts::RuntimeGeneration, ime::ImeStatus};
+
+        let browser = BrowserId::new(RuntimeGeneration::new(1), 3);
+        let mut tracker = ImeCaretTracker::default();
+        assert!(!tracker.observe_revision(None));
+
+        let mut snap = ImeSnapshot {
+            browser,
+            revision: 0,
+            observed_input_epoch: 1,
+            range: None,
+            character_bounds: Vec::new(),
+            status: ImeStatus::Unavailable,
+        };
+        assert!(!tracker.observe_revision(Some(&snap)));
+
+        snap.revision = 1;
+        assert!(tracker.observe_revision(Some(&snap)));
+        assert!(!tracker.observe_revision(Some(&snap)));
+
+        snap.revision = 2;
+        assert!(tracker.observe_revision(Some(&snap)));
+        assert!(!tracker.observe_revision(Some(&snap)));
+    }
+
+    #[test]
+    fn native_context_menu_slot_suppresses_blur_while_open_and_after_dismiss() {
+        let slot = NativeContextMenuSlot::new();
+        assert!(!native_context_menu_suppresses_blur(&slot));
+
+        slot.mark_opened();
+        assert!(native_context_menu_suppresses_blur(&slot));
+
+        slot.mark_dismissed();
+        assert!(native_context_menu_suppresses_blur(&slot));
+
+        slot.clear();
+        assert!(!native_context_menu_suppresses_blur(&slot));
     }
 }

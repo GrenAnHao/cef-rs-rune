@@ -1,0 +1,17 @@
+[package]
+name = "cef-rs-rune-playground"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Event-binding reference testbed for cef-rs-rune (network, upload, host policy, JS bridge)"
+
+[[bin]]
+name = "rune-cef-playground"
+path = "src/main.rs"
+
+[dependencies]
+cef-rs-rune = { path = "../.." }
+cef-rs-component.workspace = true
+rune.workspace = true
+rune-media.workspace = true

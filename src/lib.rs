@@ -18,6 +18,8 @@ pub mod dpi_guard;
 #[cfg(target_os = "windows")]
 pub mod events;
 #[cfg(target_os = "windows")]
+pub mod host;
+#[cfg(target_os = "windows")]
 pub mod js_repository;
 #[cfg(target_os = "windows")]
 pub mod keymap;
@@ -25,6 +27,8 @@ pub mod keymap;
 pub mod menu;
 #[cfg(target_os = "windows")]
 pub mod native_view;
+#[cfg(target_os = "windows")]
+pub mod ole_drag;
 #[cfg(target_os = "windows")]
 pub mod surface;
 
@@ -48,6 +52,13 @@ pub use events::{
     RuneBrowserCallbacks, SourceViewState,
 };
 #[cfg(target_os = "windows")]
+pub use host::{
+    CefDesktopDefaults, CefHostConfig, CefHostState, CefHostSurfaceMode, CefHostTab,
+    CefHostTabPoll, CefHostView, CefRuneHost, HostDownloadItem, build_cef_app,
+    cap_file_dialog_paths, parse_accept_filters, run_browser_app, sanitize_download_filename,
+    unique_download_path,
+};
+#[cfg(target_os = "windows")]
 pub use js_repository::{
     BoundObject, BoundProperty, CallbackReplyKind, JsBindingOptions, JsBindingSettings,
     JsCallContext, JsCallbackHandle, JsDate, JsInvocationOutcome, JsInvocationToken,
@@ -60,5 +71,10 @@ pub use keymap::{cef_event_flags, key_event_to_cef_inputs, mouse_modifiers_from_
 pub use menu::{ContextMenuMode, RuneMenuPresenter, menu_model_to_popup};
 #[cfg(target_os = "windows")]
 pub use native_view::RuneNativeCefBrowser;
+#[cfg(target_os = "windows")]
+pub use ole_drag::{
+    install_win32_ole_drag, install_win32_ole_drag_hwnd, uninstall_win32_ole_drag,
+    uninstall_win32_ole_drag_hwnd,
+};
 #[cfg(target_os = "windows")]
 pub use surface::{RuneSurfaceStats, RuneSurfaceTarget, adapter_luid, window_hwnd};

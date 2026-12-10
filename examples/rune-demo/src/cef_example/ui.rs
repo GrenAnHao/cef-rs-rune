@@ -240,7 +240,7 @@ fn action_btn(
         .center()
         .child(text(label).font(TextStyle::new(12.0, 500.0)).color(fg));
     if enabled {
-        e = e.on_press_tx(on_press);
+        e = e.on_press(on_press);
     }
     e
 }
@@ -257,7 +257,7 @@ fn menu_btn(
         .radius(3.0)
         .center()
         .child(text(label).font(TextStyle::new(12.0, 500.0)).color(FG_DARK))
-        .on_press_tx(move |s: &mut ExampleAppState, tx: &mut Tx| {
+        .on_press(move |s: &mut ExampleAppState, tx: &mut Tx| {
             let popup = build_menu(s);
             tx.popup_menu::<ExampleAppState>(
                 popup,
@@ -487,7 +487,7 @@ fn render_tab_strip(s: &ExampleAppState) -> El {
             .fill(bg)
             .center_y()
             .child(text(label).font(TextStyle::new(12.0, 500.0)).color(FG_DARK))
-            .on_press_tx(move |st: &mut ExampleAppState, tx| {
+            .on_press(move |st: &mut ExampleAppState, tx: &mut Tx| {
                 st.apply_action(ExampleAction::SwitchTab(tid), tx);
             });
 
@@ -498,7 +498,7 @@ fn render_tab_strip(s: &ExampleAppState) -> El {
                 .radius(2.0)
                 .center()
                 .child(text("x").font(TextStyle::new(12.0, 600.0)).color(FG_DARK))
-                .on_press_tx(move |st: &mut ExampleAppState, tx| {
+                .on_press(move |st: &mut ExampleAppState, tx: &mut Tx| {
                     st.apply_action(ExampleAction::CloseTab(tid), tx);
                 }),
         );
@@ -874,7 +874,7 @@ fn render_sidebar(tab: &ExampleTabModel) -> El {
                                 .font(TextStyle::new(11.5, 500.0))
                                 .color(FG_DARK),
                         )
-                        .on_press_tx(|st: &mut ExampleAppState, tx| {
+                        .on_press(|st: &mut ExampleAppState, tx: &mut Tx| {
                             st.apply_action(ExampleAction::SetRenderAngle(0.0), tx);
                         }),
                 )
@@ -905,7 +905,7 @@ fn render_sidebar(tab: &ExampleTabModel) -> El {
                                 .font(TextStyle::new(11.5, 500.0))
                                 .color(FG_DARK),
                         )
-                        .on_press_tx(|st: &mut ExampleAppState, tx| {
+                        .on_press(|st: &mut ExampleAppState, tx: &mut Tx| {
                             st.apply_action(ExampleAction::SetWatermarkOpacity(1.0), tx);
                         }),
                 )
@@ -1472,7 +1472,7 @@ fn render_certificate_modal(modal: &PendingCertModal, selected_index: Option<usi
                                 .font(TextStyle::new(11.5, 400.0))
                                 .color(FG_DARK),
                         )
-                        .on_press_tx(move |st: &mut ExampleAppState, _tx| {
+                        .on_press(move |st: &mut ExampleAppState| {
                             st.selected_cert_index = Some(idx);
                         }),
                 );

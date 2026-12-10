@@ -3,11 +3,12 @@ param(
     [ValidateSet("MultiThread", "ExternalPump")][string]$Mode = "MultiThread",
     [ValidateSet("Auto", "Software", "D3d11")][string]$Backend = "Auto",
     [switch]$NativeHwnd,
-    [ValidateSet("Cef", "Rune", "Win32")][string]$ContextMenu = "Rune",
+    [ValidateSet("Cef", "Rune", "Win32")][string]$ContextMenu = "Cef",
     [string]$Url = "",
     [int]$SmokeSeconds = 0,
     [switch]$Release,
-    [switch]$BuildOnly
+    [switch]$BuildOnly,
+    [string]$CefPath = ""
 )
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
@@ -26,7 +27,7 @@ try {
     }
     $targetTriple = "x86_64-pc-windows-msvc"
     $profileDir = if ($Release) { "release" } else { "debug" }
-    $cefPath = Resolve-CefPath ""
+    $cefPath = Ensure-CefSdk $CefPath
     $env:CEF_PATH = $cefPath
 
     Write-Host "Building cef-rs-helper ($profileDir)..."

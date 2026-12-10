@@ -85,7 +85,7 @@ pub fn toolbar_button<S: 'static>(
         .center()
         .child(text(label).font(TextStyle::new(12.5, 500.0)).color(fg));
     if enabled {
-        e = e.on_press_tx(on_press);
+        e = e.on_press(on_press);
     }
     e
 }
