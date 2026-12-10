@@ -31,92 +31,131 @@ Drop-in native-handled browser component (`CefRuneHost`) plus fine-grained netwo
 
 ## Live Demos & Headless Recordings
 
-All 7 demos below were recorded headlessly at `30 fps` directly from Rune's off-screen frame pipeline via [`scripts/record-examples.ps1`](scripts/record-examples.ps1). Click any preview to open the full `.mp4`, or expand the player below each card.
+All 7 demos below were recorded headlessly at `30 fps` directly from Rune's off-screen frame pipeline via [`scripts/record-examples.ps1`](scripts/record-examples.ps1). Each showcase preview below renders at **full page width** for legible UI text; click any animated preview to download or play the full-resolution H.264 `.mp4`.
 
 ### Showcase Apps
 
-<table>
-<tr>
-<td width="50%" valign="top">
+#### 1. `rune-cef-playground` — Network & 2-Layer Upload Interception Testbench
 
-#### 1. `rune-cef-playground` — Event-Binding & Policy Testbench
-[![rune-cef-playground](docs/videos/rune-cef-playground.webp)](docs/videos/rune-cef-playground.mp4)
+`1380×860 · 30 fps` · [HD MP4](docs/videos/rune-cef-playground.mp4) · [Source](examples/event-playground) · `.\scripts\run-playground.ps1`
 
-4-hook network pipeline (`AddHeaders` / `Cancel` / `Mock` / `ResponseBodyFilter`), **L1 `FileDialogService` + L2 `ResourceInterceptor` upload guard**, host policy switches, Rust ↔ JS RPC, and live color-coded verdict feed.
+Demonstrates the 4-hook network pipeline (`AddHeaders` / `Cancel` / `Mock` / `ResponseBodyFilter`), **L1 `FileDialogService` (`.exe` rejected, `.txt` accepted) + L2 `ResourceInterceptor` (`403 BLOCKED · KEYWORD` / `SIZE`, `200 ALLOWED`)**, host policy guards, Rust ↔ JS RPC, and live color-coded verdicts.
 
-<details>
-<summary>▶ Play HD MP4 (30 fps, 1380×860) · <a href="examples/event-playground">Source</a></summary>
+<p align="center">
+  <a href="docs/videos/rune-cef-playground.mp4">
+    <img src="docs/videos/rune-cef-playground.webp" alt="rune-cef-playground demo" width="100%" />
+  </a>
+</p>
 
-<video src="docs/videos/rune-cef-playground.mp4" controls muted loop playsinline width="100%"></video>
+<br />
 
-</details>
+#### 2. `simple-net-intercept` — Minimal Upload & Request Guard Starter
 
-</td>
-<td width="50%" valign="top">
+`1100×740 · 30 fps` · [HD MP4](docs/videos/simple-net-intercept.mp4) · [Source](examples/simple/src/bin/simple-net-intercept.rs) · `.\scripts\run-simple.ps1 -Example simple-net-intercept`
 
-#### 2. `simple-net-intercept` — Upload & Request Guard Starter
-[![simple-net-intercept](docs/videos/simple-net-intercept.webp)](docs/videos/simple-net-intercept.mp4)
+Single-file starter showing `Browser fetch() → Rust ResourceInterceptor → Verdict` with zero-hop `200 MOCKED`, upload body inspection (`200 ALLOWED` vs `403 BLOCKED`), and live Rune status bar counters.
 
-Minimal 1-file starter demonstrating `Browser fetch() → Rust ResourceInterceptor → Verdict`: in-memory `200 MOCKED`, upload body inspection (`200 ALLOWED` vs `403 BLOCKED`), and live status bar counters.
+<p align="center">
+  <a href="docs/videos/simple-net-intercept.mp4">
+    <img src="docs/videos/simple-net-intercept.webp" alt="simple-net-intercept demo" width="100%" />
+  </a>
+</p>
 
-<details>
-<summary>▶ Play HD MP4 (30 fps, 1100×740) · <a href="examples/simple/src/bin/simple-net-intercept.rs">Source</a></summary>
+<br />
 
-<video src="docs/videos/simple-net-intercept.mp4" controls muted loop playsinline width="100%"></video>
+#### 3. `rune-cef-demo` — Zero-Copy D3D11 → D3D12 OSR & Diagnostics
 
-</details>
+`1280×820 · 30 fps` · [HD MP4](docs/videos/rune-cef-demo.mp4) · [Source](examples/rune-demo) · `.\scripts\run-rune.ps1`
 
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
+Live GPU shared-texture / OSR composition with floating Find-in-Page bar, zoom telemetry, WebGL rendering, and real-time frame diagnostics inside Rune.
 
-#### 3. `rune-cef-demo` — Interactive WGPU Composition & Diagnostics
-[![rune-cef-demo](docs/videos/rune-cef-demo.webp)](docs/videos/rune-cef-demo.mp4)
+<p align="center">
+  <a href="docs/videos/rune-cef-demo.mp4">
+    <img src="docs/videos/rune-cef-demo.webp" alt="rune-cef-demo demo" width="100%" />
+  </a>
+</p>
 
-Live GPU shared-texture / OSR rendering with interactive WebGL diagnostics, smooth scrolling, and real-time frame/input telemetry inside Rune.
+<br />
 
-<details>
-<summary>▶ Play HD MP4 (30 fps, 1280×820) · <a href="examples/rune-demo">Source</a></summary>
+#### 4. `rune-cef-example` — Multi-Tab Desktop Host & Inspector
 
-<video src="docs/videos/rune-cef-demo.mp4" controls muted loop playsinline width="100%"></video>
+`1240×820 · 30 fps` · [HD MP4](docs/videos/rune-cef-example.mp4) · [Source](examples/rune-demo/src/bin/rune-cef-example.rs) · `.\scripts\run-rune-example.ps1`
 
-</details>
+Desktop-class tabbed browser shell with menu bar, navigation controls, Tweak Rendering sliders, DevTools / Inspector sidebar, and bookmark/history state.
 
-</td>
-<td width="50%" valign="top">
+<p align="center">
+  <a href="docs/videos/rune-cef-example.mp4">
+    <img src="docs/videos/rune-cef-example.webp" alt="rune-cef-example demo" width="100%" />
+  </a>
+</p>
 
-#### 4. `rune-cef-example` — Multi-Tab Browser & Full API Showcase
-[![rune-cef-example](docs/videos/rune-cef-example.webp)](docs/videos/rune-cef-example.mp4)
-
-Desktop-class tabbed browser shell with navigation bar, DevTools drawer, bookmarks/history state, and interactive Rune-driven page controls.
-
-<details>
-<summary>▶ Play HD MP4 (30 fps, 1240×820) · <a href="examples/rune-demo/src/bin/rune-cef-example.rs">Source</a></summary>
-
-<video src="docs/videos/rune-cef-example.mp4" controls muted loop playsinline width="100%"></video>
-
-</details>
-
-</td>
-</tr>
-</table>
+---
 
 ### Focused Starters (`examples/simple`)
 
-| `minimal-browser` (Drop-In `run_browser_app`) | `simple-tabs` (Multi-Tab Manager) | `simple-js-bridge` (Rust ↔ JS RPC) |
-| :---: | :---: | :---: |
-| [![minimal-browser](docs/videos/minimal-browser.webp)](docs/videos/minimal-browser.mp4) | [![simple-tabs](docs/videos/simple-tabs.webp)](docs/videos/simple-tabs.mp4) | [![simple-js-bridge](docs/videos/simple-js-bridge.webp)](docs/videos/simple-js-bridge.mp4) |
-| Minimal Rune window + toolbar + URL bar with zero manual input boilerplate · [MP4](docs/videos/minimal-browser.mp4) | Independent tab sessions, URL routing, and active-view focus switching · [MP4](docs/videos/simple-tabs.mp4) | Typed Rust host bindings invoked directly from DOM buttons and async JS · [MP4](docs/videos/simple-js-bridge.mp4) |
+<details>
+<summary><b><code>simple-js-bridge</code></b> — Typed Rust ↔ JS RPC & Bidirectional Events (<code>1100×740 · 30 fps</code>)</summary>
+
+<br />
+
+[HD MP4](docs/videos/simple-js-bridge.mp4) · [Source](examples/simple/src/bin/simple-js-bridge.rs) · `.\scripts\run-simple.ps1 -Example simple-js-bridge`
+
+<p align="center">
+  <a href="docs/videos/simple-js-bridge.mp4">
+    <img src="docs/videos/simple-js-bridge.webp" alt="simple-js-bridge demo" width="100%" />
+  </a>
+</p>
+
+</details>
 
 <details>
-<summary>📷 High-Resolution Still Captures & Reproducing Headless Recordings</summary>
+<summary><b><code>simple-tabs</code></b> — Multi-Tab Session Manager & Focus Switching (<code>1240×800 · 30 fps</code>)</summary>
 
-| `rune-cef-demo` (GPU OSR Canvas) | `rune-cef-demo` (Page Capture) | `rune-cef-example` (Browser Home) | `rune-cef-example` (Features View) |
-| :---: | :---: | :---: | :---: |
-| ![rune-demo-osr](docs/images/rune-demo-osr.png) | ![rune-demo-page-shot](docs/images/rune-demo-page-shot.png) | ![rune-example-home](docs/images/rune-example-home.png) | ![rune-example-features](docs/images/rune-example-features.png) |
+<br />
 
-To regenerate all `.mp4` videos, animated `.webp` previews, and verification contact strips locally:
+[HD MP4](docs/videos/simple-tabs.mp4) · [Source](examples/simple/src/bin/simple-tabs.rs) · `.\scripts\run-simple.ps1 -Example simple-tabs`
+
+<p align="center">
+  <a href="docs/videos/simple-tabs.mp4">
+    <img src="docs/videos/simple-tabs.webp" alt="simple-tabs demo" width="100%" />
+  </a>
+</p>
+
+</details>
+
+<details>
+<summary><b><code>minimal-browser</code></b> — Zero-Boilerplate Drop-In <code>run_browser_app</code> (<code>1200×780 · 30 fps</code>)</summary>
+
+<br />
+
+[HD MP4](docs/videos/minimal-browser.mp4) · [Source](examples/simple/src/bin/minimal-browser.rs) · `.\scripts\run-simple.ps1 -Example minimal-browser`
+
+<p align="center">
+  <a href="docs/videos/minimal-browser.mp4">
+    <img src="docs/videos/minimal-browser.webp" alt="minimal-browser demo" width="100%" />
+  </a>
+</p>
+
+</details>
+
+<details>
+<summary>📷 High-Resolution Still Captures &amp; Reproducing Headless Recordings</summary>
+
+<br />
+
+**`rune-cef-demo` — Zero-Copy D3D11 → D3D12 OSR + HUD**
+![rune-demo-osr](docs/images/rune-demo-osr.png)
+
+**`rune-cef-demo` — In-App Viewport PNG Capture (`Shot`)**
+![rune-demo-page-shot](docs/images/rune-demo-page-shot.png)
+
+**`rune-cef-example` — Desktop Host & Inspector Sidebar**
+![rune-example-home](docs/images/rune-example-home.png)
+
+**`rune-cef-example` — Multi-Tab & Find-in-Page (`1 / 2`)**
+![rune-example-features](docs/images/rune-example-features.png)
+
+To regenerate all `.mp4` videos, animated `.webp` previews (`min(1200, iw)` px), and verification contact strips locally:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\record-examples.ps1 -OutputDir docs\videos -StripDir recordings -GenerateWebp

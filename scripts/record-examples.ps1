@@ -17,7 +17,7 @@ param(
     [double]$Scale = 1.0,
     [int]$Crf = 20,
     [switch]$GenerateWebp,
-    [int]$WebpWidth = 800,
+    [int]$WebpWidth = 1200,
     [int]$WebpFps = 12,
     [string]$FfmpegDir = "",
     [switch]$SkipBuild
@@ -282,8 +282,8 @@ try {
             $webpPath = Join-Path $OutputDir "$ex.webp"
             if (Test-Path $webpPath) { Remove-Item -Force $webpPath }
             & $ffmpegExe -y -v error -i $videoPath `
-                -vf "fps=$WebpFps,scale=${WebpWidth}:-2:flags=lanczos" `
-                -c:v libwebp_anim -lossless 0 -quality 75 -compression_level 4 -loop 0 -an $webpPath
+                -vf "fps=$WebpFps,scale='min(${WebpWidth},iw)':-2:flags=lanczos" `
+                -c:v libwebp_anim -lossless 0 -quality 82 -compression_level 4 -loop 0 -an $webpPath
             if ($LASTEXITCODE -ne 0 -or -not (Test-Path $webpPath)) {
                 throw "Failed to generate animated WebP for $ex"
             }
