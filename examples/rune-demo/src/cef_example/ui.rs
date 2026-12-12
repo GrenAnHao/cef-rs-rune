@@ -133,9 +133,7 @@ pub(crate) fn render_app(s: &ExampleAppState) -> El {
     let tab_strip = render_tab_strip(s);
     let menu_bar = render_menu_bar();
     let nav_bar = render_nav_bar(s, active_tab);
-    let find_bar = active_tab
-        .filter(|t| t.find.open)
-        .map(|t| render_find_bar(t));
+    let find_bar = active_tab.filter(|t| t.find.open).map(render_find_bar);
 
     let mut content_row = row().key("main-content-row").w_full().grow(1.0).min_h(0.0);
 

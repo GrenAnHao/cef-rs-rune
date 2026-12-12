@@ -720,10 +720,12 @@ impl ExampleAppState {
             return;
         }
 
-        let mut settings = RuntimeSettings::default();
-        settings.windowless_rendering_enabled = self.config.host_mode == ExampleHostMode::Osr;
-        settings.uncaught_exception_stack_size = Some(10);
-        settings.custom_schemes = build_custom_schemes();
+        let settings = RuntimeSettings {
+            windowless_rendering_enabled: self.config.host_mode == ExampleHostMode::Osr,
+            uncaught_exception_stack_size: Some(10),
+            custom_schemes: build_custom_schemes(),
+            ..Default::default()
+        };
 
         let mut policy = TrustedContentPolicy::allow_all_http_https(true);
         policy
@@ -1765,11 +1767,10 @@ impl ExampleAppState {
             .drain(..)
             .collect();
         for req in file_reqs {
-            if self.config.smoke.is_some() || self.config.verify_tests {
-                if let Some(rt) = self.runtime.as_ref() {
-                    let _ = rt.resolve_file_dialog(req.id, FileDialogDecision::Cancel);
-                }
-            } else if !self.file_dialogs.record_request(req.id) {
+            if self.config.smoke.is_some()
+                || self.config.verify_tests
+                || !self.file_dialogs.record_request(req.id)
+            {
                 if let Some(rt) = self.runtime.as_ref() {
                     let _ = rt.resolve_file_dialog(req.id, FileDialogDecision::Cancel);
                 }

@@ -442,13 +442,22 @@ impl ResourceInterceptor for PlaygroundResourceInterceptor {
             return InterceptAction::Cancel;
         }
 
-        // 2. Upload Interception (POST / PUT body inspection & blocking)
+        // 2. Upload Interception (POST / PUT body + multipart FILE elements + truncation guard)
         if matches!(request.method.as_str(), "POST" | "PUT") && path == "upload" {
             self.shared
                 .counters
                 .uploads_inspected
                 .fetch_add(1, Ordering::Relaxed);
             let body_bytes = request.post_body.as_deref().unwrap_or(&[]);
+            let file_bytes: u64 = request
+                .uploaded_files
+                .iter()
+                .filter_map(|f| f.size_bytes)
+                .sum();
+            let total_payload_bytes: u64 = request
+                .post_body_total_bytes
+                .unwrap_or(body_bytes.len() as u64)
+                .saturating_add(file_bytes);
 
             if policy.upload_block_all {
                 self.shared
@@ -458,28 +467,69 @@ impl ResourceInterceptor for PlaygroundResourceInterceptor {
                 self.shared.log(
                     EventCategory::Upload,
                     "BLOCK_ALL",
-                    format!("{} /upload ({} B)", request.method, body_bytes.len()),
+                    format!("{} /upload ({total_payload_bytes} B)", request.method),
                     "Blocked by upload_block_all switch",
                 );
                 return InterceptAction::Cancel;
             }
 
             if policy.upload_inspect_enabled {
-                if body_bytes.len() > policy.upload_max_bytes {
+                // Validate file-backed multipart uploads (`PostdataelementType::FILE`).
+                if !request.uploaded_files.is_empty() {
+                    let paths: Vec<PathBuf> = request
+                        .uploaded_files
+                        .iter()
+                        .map(|f| f.path.clone())
+                        .collect();
+                    let (_, rejected) = validate_upload_files(paths, FileDialogKind::OpenMultiple);
+                    if let Some(reason) = rejected.into_iter().next() {
+                        self.shared
+                            .counters
+                            .uploads_blocked
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.shared.log(
+                            EventCategory::Upload,
+                            "BLOCK_FILE",
+                            format!("{} /upload (FILE element)", request.method),
+                            reason.clone(),
+                        );
+                        let json = format!(
+                            "{{\"ok\":false,\"intercepted\":true,\"blocked\":true,\"reason\":\"{}\"}}",
+                            reason.replace('"', "'")
+                        );
+                        return InterceptAction::Respond {
+                            status_code: 403,
+                            mime_type: "application/json".into(),
+                            headers: vec![("X-Upload-Guard".into(), "blocked-file".into())],
+                            body: json.into_bytes(),
+                        };
+                    }
+                }
+
+                if total_payload_bytes > policy.upload_max_bytes as u64
+                    || request.post_body_truncated
+                {
                     self.shared
                         .counters
                         .uploads_blocked
                         .fetch_add(1, Ordering::Relaxed);
+                    let detail = if request.post_body_truncated {
+                        format!(
+                            "Truncated payload ({total_payload_bytes} B > cap) exceeded limit {} B",
+                            policy.upload_max_bytes
+                        )
+                    } else {
+                        format!("Exceeded limit {} B", policy.upload_max_bytes)
+                    };
                     self.shared.log(
                         EventCategory::Upload,
                         "BLOCK_SIZE",
-                        format!("{} /upload ({} B)", request.method, body_bytes.len()),
-                        format!("Exceeded limit {} B", policy.upload_max_bytes),
+                        format!("{} /upload ({total_payload_bytes} B)", request.method),
+                        detail,
                     );
                     let json = format!(
                         "{{\"ok\":false,\"intercepted\":true,\"blocked\":true,\"reason\":\"Payload {} B exceeds {} B limit\"}}",
-                        body_bytes.len(),
-                        policy.upload_max_bytes
+                        total_payload_bytes, policy.upload_max_bytes
                     );
                     return InterceptAction::Respond {
                         status_code: 403,
@@ -500,7 +550,7 @@ impl ResourceInterceptor for PlaygroundResourceInterceptor {
                     self.shared.log(
                         EventCategory::Upload,
                         "BLOCK_KEYWORD",
-                        format!("{} /upload ({} B)", request.method, body_bytes.len()),
+                        format!("{} /upload ({total_payload_bytes} B)", request.method),
                         "Matched sensitive keyword CONFIDENTIAL",
                     );
                     return InterceptAction::Respond {
@@ -763,11 +813,19 @@ impl AuthService for PlaygroundCapabilities {
 
 impl CertificateService for PlaygroundCapabilities {
     fn on_certificate_error(&self, request: CertificateErrorRequest) {
+        let fp_short = &request.cert_sha256_hex[..request.cert_sha256_hex.len().min(16)];
         self.shared.log(
             EventCategory::Policy,
             "CERT_ERR",
             &request.request_url,
-            format!("err={}", request.cert_error),
+            format!(
+                "err={} subj={} issuer={} sha256={} self_signed={}",
+                request.cert_error,
+                request.cert_subject,
+                request.cert_issuer,
+                fp_short,
+                request.is_self_signed
+            ),
         );
         self.shared
             .queues
@@ -1009,20 +1067,18 @@ mod tests {
         let shared = test_shared();
         let interceptor = PlaygroundResourceInterceptor::new(Arc::clone(&shared));
 
-        let blocked = interceptor.intercept(&InterceptRequest {
-            url: "http://127.0.0.1:9000/blocked".into(),
-            method: "GET".into(),
-            is_main_frame: false,
-            post_body: None,
-        });
+        let blocked = interceptor.intercept(&InterceptRequest::new(
+            "http://127.0.0.1:9000/blocked",
+            "GET",
+            false,
+        ));
         assert!(matches!(blocked, InterceptAction::Cancel));
 
-        let mocked = interceptor.intercept(&InterceptRequest {
-            url: "http://127.0.0.1:9000/api/mock".into(),
-            method: "GET".into(),
-            is_main_frame: false,
-            post_body: None,
-        });
+        let mocked = interceptor.intercept(&InterceptRequest::new(
+            "http://127.0.0.1:9000/api/mock",
+            "GET",
+            false,
+        ));
         match mocked {
             InterceptAction::Respond {
                 status_code, body, ..
@@ -1033,19 +1089,17 @@ mod tests {
             other => panic!("expected mock response, got {other:?}"),
         }
 
-        let headers = interceptor.intercept(&InterceptRequest {
-            url: "http://127.0.0.1:9000/echo-headers".into(),
-            method: "GET".into(),
-            is_main_frame: false,
-            post_body: None,
-        });
+        let headers = interceptor.intercept(&InterceptRequest::new(
+            "http://127.0.0.1:9000/echo-headers",
+            "GET",
+            false,
+        ));
         assert!(matches!(headers, InterceptAction::AddHeaders(_)));
 
-        let upload_blocked = interceptor.intercept(&InterceptRequest {
-            url: "http://127.0.0.1:9000/upload".into(),
-            method: "POST".into(),
-            is_main_frame: false,
-            post_body: Some(b"token=CONFIDENTIAL_SECRET".to_vec()),
+        let upload_blocked = interceptor.intercept(&{
+            let mut r = InterceptRequest::new("http://127.0.0.1:9000/upload", "POST", false);
+            r.post_body = Some(b"token=CONFIDENTIAL_SECRET".to_vec());
+            r
         });
         assert!(matches!(
             upload_blocked,
@@ -1055,11 +1109,10 @@ mod tests {
             }
         ));
 
-        let upload_ok = interceptor.intercept(&InterceptRequest {
-            url: "http://127.0.0.1:9000/upload".into(),
-            method: "POST".into(),
-            is_main_frame: false,
-            post_body: Some(b"{\"hello\":true}".to_vec()),
+        let upload_ok = interceptor.intercept(&{
+            let mut r = InterceptRequest::new("http://127.0.0.1:9000/upload", "POST", false);
+            r.post_body = Some(b"{\"hello\":true}".to_vec());
+            r
         });
         assert!(matches!(upload_ok, InterceptAction::AddHeaders(_)));
     }
@@ -1127,5 +1180,38 @@ mod tests {
         let _ = std::fs::remove_file(&good);
         let _ = std::fs::remove_file(&bad);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn l2_upload_interceptor_blocks_disallowed_file_elements_and_truncated_bodies() {
+        let shared = PlaygroundShared::new(RuneUiDispatcher::new(None));
+        let interceptor = PlaygroundResourceInterceptor::new(Arc::clone(&shared));
+
+        let mut file_req = InterceptRequest::new("http://127.0.0.1:9000/upload", "POST", false);
+        file_req
+            .uploaded_files
+            .push(cef_rs_rune::core::custom_schemes::UploadedFileRef {
+                path: PathBuf::from("C:\\temp\\malware.exe"),
+                size_bytes: Some(128),
+            });
+        assert!(matches!(
+            interceptor.intercept(&file_req),
+            InterceptAction::Respond {
+                status_code: 403,
+                ..
+            }
+        ));
+
+        let mut trunc_req = InterceptRequest::new("http://127.0.0.1:9000/upload", "POST", false);
+        trunc_req.post_body = Some(vec![b'A'; 1024]);
+        trunc_req.post_body_truncated = true;
+        trunc_req.post_body_total_bytes = Some(256 * 1024);
+        assert!(matches!(
+            interceptor.intercept(&trunc_req),
+            InterceptAction::Respond {
+                status_code: 403,
+                ..
+            }
+        ));
     }
 }

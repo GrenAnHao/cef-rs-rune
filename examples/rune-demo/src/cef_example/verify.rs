@@ -332,7 +332,7 @@ impl VerifyDriver {
                         && t.first_paint
                         && !t.view.handle().snapshot().navigation.is_loading
                     {
-                        let _ = t.view.load_url_with_post_data(
+                        t.view.load_url_with_post_data(
                             CUSTOM_POST_URL.into(),
                             b"test=123&data=456".to_vec(),
                             Some("application/x-www-form-urlencoded".into()),
@@ -461,7 +461,7 @@ impl VerifyDriver {
                         })
                     {
                         if let Some(t) = app.tabs.get(&id) {
-                            let _ = t.view.navigate(CHROME_PROCESS_INTERNAL_URLS.to_owned());
+                            t.view.navigate(CHROME_PROCESS_INTERNAL_URLS.to_owned());
                         }
                         self.chrome_ready_at = None;
                         self.find_substep = 1;

@@ -1001,12 +1001,7 @@ mod tests {
             "attachment; filename=\"cef-rs-component-example-report.txt\""
         ));
         let interceptor = ExampleResourceInterceptor;
-        let home = interceptor.intercept(&InterceptRequest {
-            url: DEFAULT_HOME_URL.into(),
-            method: "GET".into(),
-            is_main_frame: true,
-            post_body: None,
-        });
+        let home = interceptor.intercept(&InterceptRequest::new(DEFAULT_HOME_URL, "GET", true));
         match home {
             InterceptAction::Respond {
                 status_code,
@@ -1021,11 +1016,10 @@ mod tests {
             other => panic!("unexpected action: {other:?}"),
         }
 
-        let post_resp = interceptor.intercept(&InterceptRequest {
-            url: CUSTOM_POST_URL.into(),
-            method: "POST".into(),
-            is_main_frame: true,
-            post_body: Some(b"user=component&mode=custom".to_vec()),
+        let post_resp = interceptor.intercept(&{
+            let mut r = InterceptRequest::new(CUSTOM_POST_URL, "POST", true);
+            r.post_body = Some(b"user=component&mode=custom".to_vec());
+            r
         });
         match post_resp {
             InterceptAction::Respond {
@@ -1044,11 +1038,14 @@ mod tests {
             other => panic!("unexpected post response: {other:?}"),
         }
 
-        let ajax_resp = interceptor.intercept(&InterceptRequest {
-            url: "https://cef-rs-component.com/PostDataAjaxTest.html".into(),
-            method: "POST".into(),
-            is_main_frame: false,
-            post_body: Some(b"ajax=ok".to_vec()),
+        let ajax_resp = interceptor.intercept(&{
+            let mut r = InterceptRequest::new(
+                "https://cef-rs-component.com/PostDataAjaxTest.html",
+                "POST",
+                false,
+            );
+            r.post_body = Some(b"ajax=ok".to_vec());
+            r
         });
         match ajax_resp {
             InterceptAction::Respond {
@@ -1064,22 +1061,14 @@ mod tests {
             other => panic!("unexpected ajax response: {other:?}"),
         }
 
-        let empty_post = interceptor.intercept(&InterceptRequest {
-            url: CUSTOM_POST_URL.into(),
-            method: "GET".into(),
-            is_main_frame: true,
-            post_body: None,
-        });
+        let empty_post =
+            interceptor.intercept(&InterceptRequest::new(CUSTOM_POST_URL, "GET", true));
         assert!(
             matches!(empty_post, InterceptAction::Respond { status_code: 200, body, .. } if body == b"Post Data: null")
         );
 
-        let bench_resp = interceptor.intercept(&InterceptRequest {
-            url: BENCHMARK_SUITE_URL.into(),
-            method: "GET".into(),
-            is_main_frame: true,
-            post_body: None,
-        });
+        let bench_resp =
+            interceptor.intercept(&InterceptRequest::new(BENCHMARK_SUITE_URL, "GET", true));
         assert!(matches!(
             bench_resp,
             InterceptAction::Respond {
@@ -1100,12 +1089,7 @@ mod tests {
             (DESKTOP_UX_FIXTURES_URL, "SEARCH_TOKEN_ALPHA"),
             (BEFORE_UNLOAD_TEST_URL, "beforeunload"),
         ] {
-            match interceptor.intercept(&InterceptRequest {
-                url: url.into(),
-                method: "GET".into(),
-                is_main_frame: true,
-                post_body: None,
-            }) {
+            match interceptor.intercept(&InterceptRequest::new(url, "GET", true)) {
                 InterceptAction::Respond {
                     status_code: 200,
                     mime_type,
