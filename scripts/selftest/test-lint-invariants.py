@@ -57,7 +57,10 @@ def make_minimal_passing_tree(base: Path) -> Path:
     (base / "helper" / "scripts" / "cargo-run.ps1").write_text('& (Join-Path $PSScriptRoot "../../scripts/cargo-run.ps1") @args\nexit $LASTEXITCODE\n', encoding="utf-8")
     (base / "examples" / "rune-demo" / "scripts" / "cargo-run.ps1").write_text('& (Join-Path $PSScriptRoot "../../../scripts/cargo-run.ps1") @args\nexit $LASTEXITCODE\n', encoding="utf-8")
     (base / ".github" / "workflows" / "ci.yml").write_text(f"CEF_VERSION: 156.0.31\nCEF_RS_REV: {CEF_REV}\n", encoding="utf-8")
-    (base / ".github" / "workflows" / "release.yml").write_text(f"CEF_VERSION: 156.0.31\nCEF_RS_REV: {CEF_REV}\n", encoding="utf-8")
+    (base / ".github" / "workflows" / "release.yml").write_text(
+        f"CEF_VERSION: 156.0.31\nCEF_RS_REV: {CEF_REV}\nrune-cef-demo rune-cef-example rune-cef-playground\n",
+        encoding="utf-8",
+    )
     (base / ".gitignore").write_text("/target/\n__pycache__/\n", encoding="utf-8")
     (base / "Cargo.lock").write_text("# lock\n", encoding="utf-8")
     (base / "src" / "lib.rs").write_text("pub fn ok() {}\n", encoding="utf-8")
@@ -150,7 +153,15 @@ def main() -> int:
             )
             assert_fails_with(r, "Missing package runner: examples/extra/scripts/cargo-run.ps1")
 
-    passed = 10
+        with tempfile.TemporaryDirectory() as t11:
+            r = make_minimal_passing_tree(Path(t11) / "r")
+            (r / ".github" / "workflows" / "release.yml").write_text(
+                f"CEF_VERSION: 156.0.31\nCEF_RS_REV: {CEF_REV}\nrune-cef-demo rune-cef-example\n",
+                encoding="utf-8",
+            )
+            assert_fails_with(r, "rune-cef-playground")
+
+    passed = 11
     print(f"SELFTEST_LINT_INVARIANTS_OK ({passed}/{passed} cases passed)")
     return 0
 

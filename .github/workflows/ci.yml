@@ -4,6 +4,9 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '30 4 * * *'
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -15,7 +18,7 @@ env:
 
 jobs:
   fmt:
-    name: Format Check
+    name: Format & Invariants Check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,7 +30,7 @@ jobs:
       - run: python3 -B scripts/selftest/test-lint-invariants.py
 
   windows-msvc:
-    name: Windows x64 MSVC Checks & Unit Tests
+    name: Windows x64 MSVC Checks, Clippy, Tests & Headless Smoke
     runs-on: windows-latest
     defaults:
       run:
@@ -41,6 +44,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           cache-directories: |
@@ -61,7 +65,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path C:\cef | Out-Null
           export-cef-dir --force C:\cef\156.0.31_windows_x86_64
 
-      - name: Check workspace, build helper, and run unit tests
+      - name: Check workspace, clippy, build helper, and run unit tests
         env:
           CEF_PATH: C:\cef\156.0.31_windows_x86_64
         run: |
@@ -72,6 +76,8 @@ jobs:
           Set-Utf8CompilerFlag
           cargo check --locked --workspace --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked --workspace --target x86_64-pc-windows-msvc -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --target x86_64-pc-windows-msvc -p cef-rs-rune --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --target x86_64-pc-windows-msvc -p cef-rs-rune-examples --bin rune-cef-example
@@ -80,3 +86,21 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --locked --target x86_64-pc-windows-msvc -p cef-rs-rune-helper --bin cef-rs-helper
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run headless UI & CEF smoke suite
+        env:
+          CEF_PATH: C:\cef\156.0.31_windows_x86_64
+          POC_TARGET_DIR: C:\t
+          CEF_RS_DISABLE_GPU: swiftshader
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          pwsh -NoProfile -File scripts/smoke-headless.ps1 -OutputDir "$env:RUNNER_TEMP\smoke-artifacts"
+
+      - name: Upload headless smoke artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cef-rs-rune-headless-smoke
+          path: ${{ runner.temp }}\smoke-artifacts\*
+          if-no-files-found: ignore

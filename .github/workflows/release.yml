@@ -110,6 +110,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --locked --release --target $env:TARGET -p cef-rs-rune-examples --bin rune-cef-demo --bin rune-cef-example
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --target $env:TARGET -p cef-rs-rune-playground --bin rune-cef-playground
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --target $env:TARGET -p cef-rs-rune-simple --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Stage and validate component bundles
         env:
@@ -125,7 +129,8 @@ jobs:
 
           $targets = @(
             @{ Name = "cef-rs-rune-demo-win-x64-$env:REL_TAG"; Bin = 'rune-cef-demo.exe' },
-            @{ Name = "cef-rs-rune-example-win-x64-$env:REL_TAG"; Bin = 'rune-cef-example.exe' }
+            @{ Name = "cef-rs-rune-example-win-x64-$env:REL_TAG"; Bin = 'rune-cef-example.exe' },
+            @{ Name = "cef-rs-rune-playground-win-x64-$env:REL_TAG"; Bin = 'rune-cef-playground.exe' }
           )
 
           foreach ($t in $targets) {
@@ -160,6 +165,29 @@ jobs:
             Write-Host "Validated bundle: $bundleDir ($($manifest.runtime.Count) runtime files)"
           }
 
+          # Combined shared-runtime suite bundle: all showcase & starter binaries share ONE CEF 156.0.31 runtime.
+          $suiteName = "cef-rs-rune-suite-win-x64-$env:REL_TAG"
+          $suiteDir = Join-Path $stageRoot $suiteName
+          pwsh -NoProfile -File .\scripts\package-component.ps1 `
+            -HostExecutable (Join-Path $binDir 'rune-cef-playground.exe') `
+            -HelperExecutable $helperExe `
+            -CefPath $env:CEF_PATH `
+            -OutputDirectory $suiteDir `
+            -HostBuildVersion $env:REL_TAG `
+            -ComponentVersion '0.1.0'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($extraBin in @(
+            'rune-cef-demo.exe',
+            'rune-cef-example.exe',
+            'minimal-browser.exe',
+            'simple-tabs.exe',
+            'simple-js-bridge.exe',
+            'simple-net-intercept.exe'
+          )) {
+            Copy-Item -LiteralPath (Join-Path $binDir $extraBin) -Destination (Join-Path $suiteDir $extraBin) -Force
+          }
+          Write-Host "Staged shared-runtime suite bundle: $suiteDir"
+
       - name: Archive release bundles and generate SHA256SUMS
         env:
           REL_TAG: ${{ steps.version.outputs.tag }}
@@ -171,6 +199,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
           $names = @(
+            "cef-rs-rune-suite-win-x64-$env:REL_TAG",
+            "cef-rs-rune-playground-win-x64-$env:REL_TAG",
             "cef-rs-rune-demo-win-x64-$env:REL_TAG",
             "cef-rs-rune-example-win-x64-$env:REL_TAG"
           )
@@ -226,11 +256,13 @@ jobs:
             Windows x64 (`x86_64-pc-windows-msvc`) Release builds for **cef-rs-rune ${{ steps.version.outputs.tag }}**.
 
             ### Included Archives
-            - `cef-rs-rune-demo-win-x64-${{ steps.version.outputs.tag }}.zip`: Multi-tab Rune browser demo (`rune-cef-demo.exe`) + `cef-rs-helper.exe` + CEF `156.0.31` runtime + `component-runtime.json`.
-            - `cef-rs-rune-example-win-x64-${{ steps.version.outputs.tag }}.zip`: Full `cef-rs-rune` showcase & desktop feature test suite (`rune-cef-example.exe`) + `cef-rs-helper.exe` + CEF `156.0.31` runtime + `component-runtime.json`.
+            - `cef-rs-rune-suite-win-x64-${{ steps.version.outputs.tag }}.zip`: **All-in-one shared-runtime suite** (`rune-cef-playground.exe`, `rune-cef-demo.exe`, `rune-cef-example.exe`, `minimal-browser.exe`, `simple-tabs.exe`, `simple-js-bridge.exe`, `simple-net-intercept.exe`) sharing a single `cef-rs-helper.exe` + CEF `156.0.31` runtime.
+            - `cef-rs-rune-playground-win-x64-${{ steps.version.outputs.tag }}.zip`: Network, 2-layer upload & policy interception testbench (`rune-cef-playground.exe`) + CEF `156.0.31` runtime.
+            - `cef-rs-rune-demo-win-x64-${{ steps.version.outputs.tag }}.zip`: Multi-tab Rune browser demo (`rune-cef-demo.exe`) + CEF `156.0.31` runtime.
+            - `cef-rs-rune-example-win-x64-${{ steps.version.outputs.tag }}.zip`: Full `cef-rs-rune` showcase & desktop feature test suite (`rune-cef-example.exe`) + CEF `156.0.31` runtime.
             - `SHA256SUMS.txt` / `*.sha256`: SHA-256 verification sums.
 
             ### Verification (PowerShell)
             ```powershell
-            Get-FileHash .\cef-rs-rune-demo-win-x64-${{ steps.version.outputs.tag }}.zip -Algorithm SHA256
+            Get-FileHash .\cef-rs-rune-suite-win-x64-${{ steps.version.outputs.tag }}.zip -Algorithm SHA256
             ```

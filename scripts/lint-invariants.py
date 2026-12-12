@@ -25,14 +25,10 @@ COMPONENT_DEP_CRATES = (
     "cef-rs-component",
 )
 RUNE_DEP_CRATES = ("rune", "rune-core", "rune-media")
-PACKAGE_MANIFESTS = (
-    "Cargo.toml",
-    "helper/Cargo.toml",
-    "examples/rune-demo/Cargo.toml",
-)
-PACKAGE_RUNNERS = (
-    "helper/scripts/cargo-run.ps1",
-    "examples/rune-demo/scripts/cargo-run.ps1",
+REQUIRED_RELEASE_BINS = (
+    "rune-cef-demo",
+    "rune-cef-example",
+    "rune-cef-playground",
 )
 
 
@@ -176,6 +172,10 @@ def check_pinned_versions_and_deps(root: Path, errors: list[str]) -> tuple[str |
             wf_text = wf_path.read_text(encoding="utf-8")
             if EXPECTED_CEF_VERSION not in wf_text or EXPECTED_CEF_RS_REV not in wf_text:
                 errors.append(f".github/workflows/{wf_name} must pin CEF {EXPECTED_CEF_VERSION} and rev {EXPECTED_CEF_RS_REV}")
+            if wf_name == "release.yml":
+                for bin_name in REQUIRED_RELEASE_BINS:
+                    if bin_name not in wf_text:
+                        errors.append(f".github/workflows/release.yml must package `{bin_name}`")
 
     return comp_rev, rune_rev
 
