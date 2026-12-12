@@ -1,5 +1,6 @@
 //! Simple Rust <-> JS bidirectional bridge starter using `CustomSchemeConfig`,
-//! `JsObjectRepository`, `PostMessage`, and `evaluate_script_async`.
+//! `PreloadScript`, `JsObjectRepository`, JSON `PostMessage`, zero-copy binary
+//! shared-memory IPC (`postBinary` / `onBinaryMessage`), and `evaluate_script_async`.
 
 use std::{
     collections::BTreeMap,
@@ -31,8 +32,24 @@ const INDEX_HTML: &[u8] = br#"<!doctype html>
   <p>Served from custom scheme <code>app://simple/index.html</code>.</p>
   <button onclick="callGreeter()">Call greeter.hello() &amp; greeter.add()</button>
   <button onclick="sendMsg()">Send PostMessage to Rust</button>
+  <button onclick="sendBinary()">Send Binary Shared-Memory Ping</button>
   <pre id="out">Waiting...</pre>
   <script>
+    const preloadInfo = globalThis.__RUST_PRELOAD__
+      ? `preload=${globalThis.__RUST_PRELOAD__.version}`
+      : 'preload=missing';
+    document.getElementById('out').textContent = `Booted (${preloadInfo})`;
+
+    if (globalThis.rustCef && typeof globalThis.rustCef.onBinaryMessage === 'function') {
+      globalThis.rustCef.onBinaryMessage(function(channel, buf) {
+        const bytes = Array.from(new Uint8Array(buf))
+          .map((b) => b.toString(16).padStart(2, '0'))
+          .join(' ');
+        document.getElementById('out').textContent =
+          `${preloadInfo} | Binary pong [${channel}]: ${bytes}`;
+      });
+    }
+
     window.__fromRust = function(msg) {
       document.getElementById('out').textContent = 'From Rust eval: ' + msg;
       return 'js-ack:' + msg;
@@ -47,6 +64,14 @@ const INDEX_HTML: &[u8] = br#"<!doctype html>
       CefRsComponent.PostMessage({ event: 'clicked', at: Date.now() });
       document.getElementById('out').textContent = 'Sent PostMessage to Rust (see top bar)';
     }
+    function sendBinary() {
+      if (globalThis.rustCef && typeof globalThis.rustCef.postBinary === 'function') {
+        const ping = new Uint8Array([0x01, 0x02, 0x03, 0x04, 0xCA, 0xFE]);
+        globalThis.rustCef.postBinary('demo.ping', ping);
+      }
+    }
+    // Exercise binary shared-memory round-trip immediately on load.
+    sendBinary();
   </script>
 </body>
 </html>"#;
@@ -54,6 +79,7 @@ const INDEX_HTML: &[u8] = br#"<!doctype html>
 struct SimpleBridgeApp {
     host: CefRuneHost,
     last_message: Arc<Mutex<String>>,
+    last_binary: String,
     pending_eval: Option<AsyncOpFuture<Option<String>>>,
     eval_result: String,
 }
@@ -93,11 +119,17 @@ impl SimpleBridgeApp {
 
         let config = CefHostConfig::new("app://simple/index.html")
             .with_custom_scheme(scheme)
-            .with_js_repository(repo);
+            .with_js_repository(repo)
+            .with_preload_script(
+                "sdk-preload.js",
+                "globalThis.__RUST_PRELOAD__ = Object.freeze({ version: '2.0', ready: true });",
+                true,
+            );
 
         Self {
             host: CefRuneHost::new(config),
             last_message,
+            last_binary: "none".to_owned(),
             pending_eval: None,
             eval_result: String::new(),
         }
@@ -125,17 +157,37 @@ impl CefHostState for SimpleBridgeApp {
     }
 
     fn on_cef_poll(&mut self, _dt: f64, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        let incoming_bin: Vec<(u64, String, Vec<u8>)> = self
+            .host
+            .last_poll_events()
+            .iter()
+            .flat_map(|ev| {
+                ev.summary
+                    .binary_messages
+                    .iter()
+                    .map(move |b| (ev.tab_id, b.channel.clone(), b.payload.clone()))
+            })
+            .collect();
+        for (tab_id, channel, mut payload) in incoming_bin {
+            self.last_binary = format!("{channel} ({} B)", payload.len());
+            payload.reverse();
+            let _ = self
+                .host
+                .post_binary_message(Some(tab_id), "demo.pong", payload);
+            changed = true;
+        }
         if let Some(fut) = self.pending_eval.as_mut()
             && let Some(res) = fut.try_take()
         {
             self.pending_eval = None;
             self.eval_result = format!("{res:?}");
-            return true;
+            changed = true;
         }
         if self.pending_eval.is_some() {
             tx.wake_after(Duration::from_millis(16));
         }
-        false
+        changed
     }
 }
 
@@ -186,8 +238,8 @@ fn view(s: &SimpleBridgeApp, _cx: &mut Cx<SimpleBridgeApp>) -> El {
         )
         .child(
             text(format!(
-                "Last postMessage: {last}  |  Eval: {}",
-                s.eval_result
+                "Binary: {}  |  Last postMessage: {last}  |  Eval: {}",
+                s.last_binary, s.eval_result
             ))
             .font(TextStyle::new(11.5, 400.0))
             .color(Color {
