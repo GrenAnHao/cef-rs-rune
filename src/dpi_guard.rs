@@ -234,6 +234,7 @@ pub(crate) fn compute_dpi_scaled_outer_size(
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+#[allow(clippy::upper_case_acronyms)]
 struct RECT {
     left: i32,
     top: i32,
@@ -243,12 +244,14 @@ struct RECT {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+#[allow(clippy::upper_case_acronyms)]
 struct SIZE {
     cx: i32,
     cy: i32,
 }
 
 #[repr(C)]
+#[allow(clippy::upper_case_acronyms)]
 struct WINDOWPOS {
     hwnd: isize,
     hwnd_insert_after: isize,

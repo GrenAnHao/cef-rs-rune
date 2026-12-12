@@ -32,6 +32,9 @@ pub struct BrowserUxState {
     pub policy_denied_count: u64,
     pub last_policy_denied: Option<PolicyAction>,
     pub renderer_crashed: bool,
+    pub renderer_unresponsive: bool,
+    pub gpu_device_lost: bool,
+    pub gpu_recovery_count: u64,
     pub observed_backend: Option<RenderPreference>,
     pub draggable_regions: Vec<DraggableRegionRect>,
 }
@@ -98,6 +101,10 @@ pub struct BrowserPollSummary {
     pub console_messages: Vec<ConsoleLogItem>,
     pub js_messages: Vec<String>,
     pub eval_completed: Vec<(EvalRequestId, EvalOutcome)>,
+    pub renderer_terminated: bool,
+    pub gpu_device_lost: bool,
+    pub gpu_recovered: bool,
+    pub gpu_recovery_failed: bool,
 }
 
 /// Console log item forwarded through [`RuneBrowserCallbacks`].
@@ -110,6 +117,7 @@ pub struct ConsoleLogItem {
 
 /// Plain Rust callbacks invoked during `poll` (outside any internal `RefCell` borrow).
 #[derive(Default)]
+#[allow(clippy::type_complexity)]
 pub struct RuneBrowserCallbacks {
     pub on_address_changed: Option<Box<dyn FnMut(&str)>>,
     pub on_title_changed: Option<Box<dyn FnMut(&str)>>,
@@ -136,6 +144,10 @@ pub(crate) struct UxEventBatch {
     pub draggable_regions_changed: bool,
     pub outbound_drag_starts: Vec<OutboundDragStart>,
     pub outbound_drag_cursor: Option<DragOperationMask>,
+    pub renderer_terminated: bool,
+    pub gpu_device_lost: bool,
+    pub gpu_recovered: bool,
+    pub gpu_recovery_failed: bool,
 }
 
 /// Dispatches non-surface [`BrowserEvent`]s into [`BrowserUxState`] and
@@ -213,8 +225,36 @@ pub(crate) fn apply_ux_event(
         BrowserEvent::CursorChanged(cursor) => {
             ux.cursor = cursor;
         }
+        BrowserEvent::RenderViewReady => {
+            ux.renderer_crashed = false;
+            ux.renderer_unresponsive = false;
+        }
+        BrowserEvent::Unresponsive => {
+            ux.renderer_unresponsive = true;
+        }
+        BrowserEvent::Responsive => {
+            ux.renderer_unresponsive = false;
+        }
         BrowserEvent::RendererTerminated { .. } => {
             ux.renderer_crashed = true;
+            ux.renderer_unresponsive = false;
+            batch.renderer_terminated = true;
+        }
+        BrowserEvent::CaptureFailed(cef_rs_core::ports::EngineError::Capture {
+            kind: cef_rs_core::ports::CaptureFailureKind::DeviceRemoved,
+            ..
+        }) => {
+            ux.gpu_device_lost = true;
+            batch.gpu_device_lost = true;
+        }
+        BrowserEvent::GpuCaptureRecovered => {
+            ux.gpu_device_lost = false;
+            ux.gpu_recovery_count = ux.gpu_recovery_count.saturating_add(1);
+            batch.gpu_recovered = true;
+        }
+        BrowserEvent::GpuCaptureRecoveryFailed { .. } => {
+            ux.gpu_device_lost = true;
+            batch.gpu_recovery_failed = true;
         }
         BrowserEvent::HostShortcutTriggered { id } => {
             batch.shortcuts.push(id);
@@ -392,4 +432,31 @@ mod tests {
         assert_eq!(batch.outbound_drag_starts, vec![start]);
         assert_eq!(batch.outbound_drag_cursor, Some(DragOperationMask::MOVE));
     }
+}
+
+/// Returns true for lifecycle/fault events delivered exclusively via `take_view_events()`
+/// (avoiding duplicate processing of UX events that are already drained by `take_ux_events()`).
+#[must_use]
+pub(crate) fn is_view_lifecycle_or_fault_event(event: &BrowserEvent) -> bool {
+    matches!(
+        event,
+        BrowserEvent::Created
+            | BrowserEvent::CreateFailed(_)
+            | BrowserEvent::Closed
+            | BrowserEvent::CloseCancelled
+            | BrowserEvent::BeforeUnloadRequested { .. }
+            | BrowserEvent::RenderViewReady
+            | BrowserEvent::RendererTerminated { .. }
+            | BrowserEvent::Unresponsive
+            | BrowserEvent::Responsive
+            | BrowserEvent::PolicyDenied { .. }
+            | BrowserEvent::LoadStarted { .. }
+            | BrowserEvent::LoadFinished { .. }
+            | BrowserEvent::LoadFailed { .. }
+            | BrowserEvent::LoadCancelled { .. }
+            | BrowserEvent::LoadingChanged { .. }
+            | BrowserEvent::CaptureFailed(_)
+            | BrowserEvent::GpuCaptureRecovered
+            | BrowserEvent::GpuCaptureRecoveryFailed { .. }
+    )
 }

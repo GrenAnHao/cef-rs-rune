@@ -19,28 +19,39 @@ use std::{
 use cef_rs_core::{
     contracts::{
         BrowserConfig, BrowserId, BrowserOptions, BrowserSurfaceMode, NativeChildHwndConfig,
-        PixelRect, ProfileStorage, RenderPreference, RuntimeConfig, RuntimeFiles, RuntimeSettings,
-        SharedTextureExportMode, ThreadMode, TrustedContentPolicy, Viewport,
+        PixelRect, ProfileConfig, ProfileHandle, ProfileStorage, RenderPreference, RuntimeConfig,
+        RuntimeFiles, RuntimeSettings, SharedTextureExportMode, ThreadMode, TrustedContentPolicy,
+        Viewport,
     },
     custom_schemes::{CustomSchemeConfig, ResourceInterceptor},
+    find::FindOperationId,
     host_capabilities::{
-        DownloadId, DownloadProgress, DownloadRequest, DownloadService, DownloadState,
+        AuthCredentials, AuthDecision, AuthRequest, AuthService, CdpMethodId, CdpObserver,
+        CertificateDecision, CertificateErrorRequest, CertificateService, CookieRecord, DownloadId,
+        DownloadProgress, DownloadRequest, DownloadService, DownloadState, DragEnterFilter,
         FileDialogDecision, FileDialogKind, FileDialogRequest, FileDialogService, HostCapabilities,
-        HostRequestId, JsDialogDecision, JsDialogKind, JsDialogRequest, JsDialogService,
-        MAX_FILE_DIALOG_PATHS, NavigationFilter, PopupFilter, PopupPolicy, PreKeyFilter,
-        ProtocolExecutionFilter, validate_download_destination,
+        HostCapabilityError, HostRequestId, JsDialogDecision, JsDialogKind, JsDialogRequest,
+        JsDialogService, KeyEventFilter, MAX_FILE_DIALOG_PATHS, NavigationFilter, PdfExportOptions,
+        PermissionDecision, PermissionRequest, PermissionService, PopupFilter, PopupPolicy,
+        PreKeyFilter, PreferenceValue, ProtocolExecutionFilter, ProxyConfig, RedactedSecret,
+        SetFocusFilter, validate_download_destination,
     },
     js_bridge::{EvalRequestId, JsBridgeConfig, JsFrameScope, MAX_JS_PAYLOAD_BYTES},
     menu::MenuLimits,
     menu_context::MenuContextLimits,
     outbound_drag::OutboundDragPolicy,
     ports::{
-        BrowserEventEnvelope, BrowserEventSink, CloseMode, CloseTicket, CommandId, EngineError,
-        FrameSink, OwnedFrame, PublishResult, RequestId, UiDispatcher,
+        BrowserEventEnvelope, BrowserEventSink, CloseMode, CloseTicket, CommandId, DiagnosticEvent,
+        DiagnosticsSink, EngineError, FrameSink, OwnedFrame, PublishResult, RequestId,
+        UiDispatcher,
     },
+    source_view::SourceOperationId,
 };
 use cef_rs_runtime::runtime::{
     Runtime, RuntimeServices, ShutdownStatus, ShutdownTicket, StartError,
+};
+use cef_rs_runtime::{
+    CookieMutationTicket, CookieVisitTicket, PdfExportTicket, ProfileActionTicket,
 };
 use rune::{
     App, AppSpec, CloseResponse, Color, CpuFirst, Cx, El, FileDialogOptions, Ime, TextEdit,
@@ -57,6 +68,63 @@ use crate::{
 };
 
 const MAX_RETAINED_DOWNLOADS: usize = 64;
+const MAX_RETAINED_DIAGNOSTICS: usize = 200;
+const MAX_AUTO_GPU_RECOVERIES: u8 = 3;
+const GPU_RECOVERY_COOLDOWN: Duration = Duration::from_millis(500);
+const MAX_AUTO_RENDERER_RECOVERIES: u8 = 3;
+const RENDERER_RECOVERY_COOLDOWN: Duration = Duration::from_secs(1);
+
+struct HostDiagnosticsCollector {
+    ring: Mutex<VecDeque<DiagnosticEvent>>,
+    downstream: Mutex<Option<Arc<dyn DiagnosticsSink>>>,
+    dispatcher: Arc<RuneUiDispatcher>,
+}
+
+impl HostDiagnosticsCollector {
+    fn new(
+        dispatcher: Arc<RuneUiDispatcher>,
+        downstream: Option<Arc<dyn DiagnosticsSink>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            ring: Mutex::new(VecDeque::with_capacity(MAX_RETAINED_DIAGNOSTICS)),
+            downstream: Mutex::new(downstream),
+            dispatcher,
+        })
+    }
+
+    fn snapshot(&self) -> Vec<DiagnosticEvent> {
+        self.ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+}
+
+impl DiagnosticsSink for HostDiagnosticsCollector {
+    fn record(&self, event: DiagnosticEvent) {
+        {
+            let mut ring = self
+                .ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if ring.len() >= MAX_RETAINED_DIAGNOSTICS {
+                ring.pop_front();
+            }
+            ring.push_back(event.clone());
+        }
+        let downstream = self
+            .downstream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(sink) = downstream {
+            sink.record(event);
+        }
+        let _ = self.dispatcher.wake();
+    }
+}
 
 struct NoopEventSink;
 impl BrowserEventSink for NoopEventSink {
@@ -90,6 +158,9 @@ pub struct CefDesktopDefaults {
     pub js_dialogs: bool,
     pub downloads: bool,
     pub before_unload_dialog: bool,
+    pub auth_dialogs: bool,
+    pub permission_prompts: bool,
+    pub certificate_prompts: bool,
     pub download_dir: Option<PathBuf>,
 }
 
@@ -100,6 +171,9 @@ impl Default for CefDesktopDefaults {
             js_dialogs: true,
             downloads: true,
             before_unload_dialog: true,
+            auth_dialogs: true,
+            permission_prompts: true,
+            certificate_prompts: true,
             download_dir: None,
         }
     }
@@ -114,6 +188,9 @@ impl CefDesktopDefaults {
             js_dialogs: false,
             downloads: false,
             before_unload_dialog: false,
+            auth_dialogs: false,
+            permission_prompts: false,
+            certificate_prompts: false,
             download_dir: None,
         }
     }
@@ -145,14 +222,25 @@ pub struct CefHostConfig {
     pub enable_tooltip_events: bool,
     pub enable_outbound_drag: bool,
     pub enable_devtools: bool,
+    /// Explicitly enables or disables headless CDP for created tabs. When `None`,
+    /// defaults to `true` for `NativeHwnd` and `false` for `Osr`.
+    pub enable_headless_cdp: Option<bool>,
+    /// Automatically rebuilds OSR D3D11 capture on `DeviceRemoved` faults (bounded retries).
+    pub auto_recover_gpu: bool,
+    /// Automatically reloads a tab when its renderer process terminates (bounded retries).
+    pub auto_recover_renderer: bool,
     pub max_tabs: usize,
     pub desktop_defaults: CefDesktopDefaults,
     pub resource_interceptor: Option<Arc<dyn ResourceInterceptor>>,
     pub capabilities: HostCapabilities,
+    pub diagnostics_sink: Option<Arc<dyn DiagnosticsSink>>,
     pub js_repository: Option<JsObjectRepository>,
     pub navigation_filter: Option<NavigationFilter>,
     pub popup_filter: Option<PopupFilter>,
     pub pre_key_filter: Option<PreKeyFilter>,
+    pub key_event_filter: Option<KeyEventFilter>,
+    pub focus_filter: Option<SetFocusFilter>,
+    pub drag_enter_filter: Option<DragEnterFilter>,
     pub protocol_execution_filter: Option<ProtocolExecutionFilter>,
     pub extended_event_mask: u32,
 }
@@ -180,14 +268,21 @@ impl CefHostConfig {
             enable_tooltip_events: true,
             enable_outbound_drag: true,
             enable_devtools: true,
+            enable_headless_cdp: None,
+            auto_recover_gpu: true,
+            auto_recover_renderer: false,
             max_tabs: 16,
             desktop_defaults: CefDesktopDefaults::default(),
             resource_interceptor: None,
             capabilities: HostCapabilities::default(),
+            diagnostics_sink: None,
             js_repository: None,
             navigation_filter: None,
             popup_filter: None,
             pre_key_filter: None,
+            key_event_filter: None,
+            focus_filter: None,
+            drag_enter_filter: None,
             protocol_execution_filter: None,
             extended_event_mask: 0,
         }
@@ -380,6 +475,48 @@ impl CefHostConfig {
     #[must_use]
     pub fn with_extended_event_mask(mut self, mask: u32) -> Self {
         self.extended_event_mask = mask;
+        self
+    }
+
+    #[must_use]
+    pub fn with_headless_cdp(mut self, enabled: bool) -> Self {
+        self.enable_headless_cdp = Some(enabled);
+        self
+    }
+
+    #[must_use]
+    pub fn with_auto_recover_gpu(mut self, enabled: bool) -> Self {
+        self.auto_recover_gpu = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_auto_recover_renderer(mut self, enabled: bool) -> Self {
+        self.auto_recover_renderer = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_diagnostics_sink(mut self, sink: Arc<dyn DiagnosticsSink>) -> Self {
+        self.diagnostics_sink = Some(sink);
+        self
+    }
+
+    #[must_use]
+    pub fn with_key_event_filter(mut self, filter: KeyEventFilter) -> Self {
+        self.key_event_filter = Some(filter);
+        self
+    }
+
+    #[must_use]
+    pub fn with_focus_filter(mut self, filter: SetFocusFilter) -> Self {
+        self.focus_filter = Some(filter);
+        self
+    }
+
+    #[must_use]
+    pub fn with_drag_enter_filter(mut self, filter: DragEnterFilter) -> Self {
+        self.drag_enter_filter = Some(filter);
         self
     }
 }
@@ -600,6 +737,13 @@ impl CefHostView {
         }
     }
 
+    pub fn recover_gpu_capture(&self) -> Result<CommandId, EngineError> {
+        match self {
+            Self::Osr(b) => b.recover_gpu_capture(),
+            Self::Native(_) => Err(EngineError::InvalidRequest),
+        }
+    }
+
     pub fn request_close(&self, mode: CloseMode) -> CloseTicket {
         match self {
             Self::Osr(b) => b.request_close(mode),
@@ -644,6 +788,12 @@ struct DefaultCapQueues {
     js_dialog_cancellations: Mutex<VecDeque<HostRequestId>>,
     downloads: Mutex<VecDeque<DownloadRequest>>,
     download_progress: Mutex<VecDeque<DownloadProgress>>,
+    auth_requests: Mutex<VecDeque<AuthRequest>>,
+    auth_cancellations: Mutex<VecDeque<HostRequestId>>,
+    permission_requests: Mutex<VecDeque<PermissionRequest>>,
+    permission_cancellations: Mutex<VecDeque<HostRequestId>>,
+    cert_errors: Mutex<VecDeque<CertificateErrorRequest>>,
+    cert_cancellations: Mutex<VecDeque<HostRequestId>>,
 }
 
 struct DefaultCapAdapter {
@@ -711,6 +861,66 @@ impl DownloadService for DefaultCapAdapter {
     }
 }
 
+impl AuthService for DefaultCapAdapter {
+    fn on_auth_credentials(&self, request: AuthRequest) {
+        self.queues
+            .auth_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(request);
+        let _ = self.dispatcher.wake();
+    }
+
+    fn on_auth_cancelled(&self, id: HostRequestId) {
+        self.queues
+            .auth_cancellations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(id);
+        let _ = self.dispatcher.wake();
+    }
+}
+
+impl PermissionService for DefaultCapAdapter {
+    fn on_permission_request(&self, request: PermissionRequest) {
+        self.queues
+            .permission_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(request);
+        let _ = self.dispatcher.wake();
+    }
+
+    fn on_permission_cancelled(&self, id: HostRequestId) {
+        self.queues
+            .permission_cancellations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(id);
+        let _ = self.dispatcher.wake();
+    }
+}
+
+impl CertificateService for DefaultCapAdapter {
+    fn on_certificate_error(&self, request: CertificateErrorRequest) {
+        self.queues
+            .cert_errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(request);
+        let _ = self.dispatcher.wake();
+    }
+
+    fn on_certificate_cancelled(&self, id: HostRequestId) {
+        self.queues
+            .cert_cancellations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(id);
+        let _ = self.dispatcher.wake();
+    }
+}
+
 /// Application state trait for zero-boilerplate [`build_cef_app`] integration.
 pub trait CefHostState: 'static {
     fn cef_host(&self) -> &CefRuneHost;
@@ -760,9 +970,19 @@ pub struct CefRuneHost {
     pending_js_dialogs: VecDeque<JsDialogRequest>,
     /// Dedicated input state bound to the built-in JS `prompt()` overlay.
     pub js_prompt_edit: TextEdit,
+    /// Dedicated username input state bound to the built-in HTTP/Proxy Auth modal.
+    pub auth_user_edit: TextEdit,
+    /// Dedicated password input state bound to the built-in HTTP/Proxy Auth modal.
+    pub auth_pass_edit: TextEdit,
     pending_before_unload: VecDeque<(u64, BeforeUnloadPrompt)>,
+    pending_auth: VecDeque<AuthRequest>,
+    pending_permissions: VecDeque<PermissionRequest>,
+    pending_certificates: VecDeque<CertificateErrorRequest>,
     downloads: Vec<HostDownloadItem>,
     download_seq: u64,
+    diagnostics_collector: Arc<HostDiagnosticsCollector>,
+    gpu_recovery_attempts: BTreeMap<u64, (u8, Instant)>,
+    renderer_recovery_attempts: BTreeMap<u64, (u8, Instant)>,
     headless_started: bool,
 }
 
@@ -784,6 +1004,8 @@ impl CefRuneHost {
     pub fn with_dispatcher(mut config: CefHostConfig, dispatcher: Arc<RuneUiDispatcher>) -> Self {
         let js_repository = config.js_repository.take();
         let initial_url = config.initial_url.clone();
+        let diagnostics_collector =
+            HostDiagnosticsCollector::new(Arc::clone(&dispatcher), config.diagnostics_sink.clone());
         Self {
             config,
             dispatcher,
@@ -808,9 +1030,17 @@ impl CefRuneHost {
             pending_file_dialogs: BTreeMap::new(),
             pending_js_dialogs: VecDeque::new(),
             js_prompt_edit: TextEdit::new(""),
+            auth_user_edit: TextEdit::new(""),
+            auth_pass_edit: TextEdit::new(""),
             pending_before_unload: VecDeque::new(),
+            pending_auth: VecDeque::new(),
+            pending_permissions: VecDeque::new(),
+            pending_certificates: VecDeque::new(),
             downloads: Vec::new(),
             download_seq: 0,
+            diagnostics_collector,
+            gpu_recovery_attempts: BTreeMap::new(),
+            renderer_recovery_attempts: BTreeMap::new(),
             headless_started: false,
         }
     }
@@ -900,6 +1130,15 @@ impl CefRuneHost {
         !self.pending_file_dialogs.is_empty()
             || !self.pending_js_dialogs.is_empty()
             || !self.pending_before_unload.is_empty()
+            || !self.pending_auth.is_empty()
+            || !self.pending_permissions.is_empty()
+            || !self.pending_certificates.is_empty()
+    }
+
+    /// Returns a snapshot of recent runtime diagnostic events captured by this host.
+    #[must_use]
+    pub fn diagnostics(&self) -> Vec<DiagnosticEvent> {
+        self.diagnostics_collector.snapshot()
     }
 
     #[must_use]
@@ -1174,10 +1413,12 @@ impl CefRuneHost {
             .clone()
             .unwrap_or(ProfileStorage::Memory);
 
-        let mut settings = RuntimeSettings::default();
-        settings.windowless_rendering_enabled = self.config.surface_mode == CefHostSurfaceMode::Osr;
-        settings.uncaught_exception_stack_size = Some(10);
-        settings.custom_schemes = self.config.custom_schemes.clone();
+        let settings = RuntimeSettings {
+            windowless_rendering_enabled: self.config.surface_mode == CefHostSurfaceMode::Osr,
+            uncaught_exception_stack_size: Some(10),
+            custom_schemes: self.config.custom_schemes.clone(),
+            ..Default::default()
+        };
 
         let mut builder = RuntimeConfig::builder()
             .thread_mode(self.config.thread_mode)
@@ -1278,10 +1519,28 @@ impl CefRuneHost {
                 .desktop_defaults
                 .js_dialogs
                 .then(|| Arc::clone(&default_adapter) as Arc<dyn JsDialogService>),
+            auth: self
+                .config
+                .desktop_defaults
+                .auth_dialogs
+                .then(|| Arc::clone(&default_adapter) as Arc<dyn AuthService>),
+            permission: self
+                .config
+                .desktop_defaults
+                .permission_prompts
+                .then(|| Arc::clone(&default_adapter) as Arc<dyn PermissionService>),
+            certificate: self
+                .config
+                .desktop_defaults
+                .certificate_prompts
+                .then(|| Arc::clone(&default_adapter) as Arc<dyn CertificateService>),
             ..Default::default()
         };
         let effective_caps = self.config.capabilities.merge_fallback(&fallback_caps);
         let _ = rt.set_host_capabilities(effective_caps);
+        rt.set_diagnostics_sink(Some(
+            Arc::clone(&self.diagnostics_collector) as Arc<dyn DiagnosticsSink>
+        ));
 
         self.runtime = Some(rt);
         self.status_text = "Initializing CEF context...".to_owned();
@@ -1297,8 +1556,28 @@ impl CefRuneHost {
         self.startup_error = Some(message);
     }
 
-    /// Opens a new tab navigated to `url`, returning the assigned tab ID.
+    /// Creates (or reuses) an isolated CEF profile for multi-account / incognito tabs.
+    pub fn create_profile(&mut self, config: ProfileConfig) -> Result<ProfileHandle, String> {
+        let rt = self
+            .runtime
+            .as_mut()
+            .ok_or_else(|| "Runtime not ready".to_owned())?;
+        rt.create_profile(config)
+            .map(|reg| reg.handle)
+            .map_err(|e| format!("create_profile failed: {e:?}"))
+    }
+
+    /// Opens a new tab navigated to `url` on the default profile, returning the assigned tab ID.
     pub fn open_tab(&mut self, url: impl Into<String>) -> Result<u64, String> {
+        self.open_tab_in_profile(url, None)
+    }
+
+    /// Opens a new tab navigated to `url` bound to `profile` (`None` uses the default profile).
+    pub fn open_tab_in_profile(
+        &mut self,
+        url: impl Into<String>,
+        profile: Option<ProfileHandle>,
+    ) -> Result<u64, String> {
         if self.runtime.is_none() {
             return Err("Runtime not ready".to_owned());
         }
@@ -1314,12 +1593,16 @@ impl CefRuneHost {
         let url = url.into();
         let accelerated = self.config.surface_mode == CefHostSurfaceMode::Osr
             && self.config.render_preference != RenderPreference::SoftwareRequired;
+        let headless_cdp = self
+            .config
+            .enable_headless_cdp
+            .unwrap_or(self.config.surface_mode == CefHostSurfaceMode::NativeHwnd);
 
         let mut options = BrowserOptions::default()
             .with_accelerated_osr(accelerated)
             .with_shared_texture_export(SharedTextureExportMode::D3d12NamedFence)
             .with_tooltip_events(self.config.enable_tooltip_events)
-            .with_headless_cdp(self.config.surface_mode == CefHostSurfaceMode::NativeHwnd)
+            .with_headless_cdp(headless_cdp)
             .with_popup_policy(self.config.popup_policy);
 
         if self.config.enable_outbound_drag {
@@ -1367,7 +1650,7 @@ impl CefRuneHost {
 
         let cfg = BrowserConfig {
             initial_url: url,
-            profile: None,
+            profile,
             render_preference: self.config.render_preference,
             viewport: initial_viewport,
             options,
@@ -1413,6 +1696,15 @@ impl CefRuneHost {
         }
         if let Some(filter) = &self.config.pre_key_filter {
             browser_handle.set_pre_key_filter(Some(Arc::clone(filter)));
+        }
+        if let Some(filter) = &self.config.key_event_filter {
+            browser_handle.set_key_event_filter(Some(Arc::clone(filter)));
+        }
+        if let Some(filter) = &self.config.focus_filter {
+            browser_handle.set_focus_filter(Some(Arc::clone(filter)));
+        }
+        if let Some(filter) = &self.config.drag_enter_filter {
+            browser_handle.set_drag_enter_filter(Some(Arc::clone(filter)));
         }
         if let Some(filter) = &self.config.protocol_execution_filter {
             browser_handle.set_protocol_execution_filter(Some(Arc::clone(filter)));
@@ -1501,6 +1793,13 @@ impl CefRuneHost {
             self.sync_js_prompt_edit();
         }
         self.pending_before_unload.retain(|(tid, _)| *tid != tab_id);
+        self.pending_auth.retain(|r| r.id.browser != browser_id);
+        self.pending_permissions
+            .retain(|r| r.id.browser != browser_id);
+        self.pending_certificates
+            .retain(|r| r.id.browser != browser_id);
+        self.gpu_recovery_attempts.remove(&tab_id);
+        self.renderer_recovery_attempts.remove(&tab_id);
         if let Some(repo) = self.js_repository.as_mut() {
             repo.purge_browser(tab_id);
         }
@@ -1625,6 +1924,256 @@ impl CefRuneHost {
         self.sync_tab_visibility();
     }
 
+    /// Resolves the front-most pending HTTP/Proxy authentication request (if any).
+    pub fn resolve_front_auth(&mut self, accept: bool) {
+        let Some(req) = self.pending_auth.pop_front() else {
+            return;
+        };
+        if let Some(rt) = self.runtime.as_ref() {
+            let decision = if accept {
+                AuthDecision::Continue(AuthCredentials {
+                    username: RedactedSecret::new(self.auth_user_edit.text.clone()),
+                    password: RedactedSecret::new(self.auth_pass_edit.text.clone()),
+                })
+            } else {
+                AuthDecision::Cancel
+            };
+            let _ = rt.resolve_auth(req.id, decision);
+        }
+        self.auth_user_edit = TextEdit::new("");
+        self.auth_pass_edit = TextEdit::new("");
+        self.sync_tab_visibility();
+    }
+
+    /// Resolves the front-most pending browser permission request (if any).
+    pub fn resolve_front_permission(&mut self, allow: bool) {
+        let Some(req) = self.pending_permissions.pop_front() else {
+            return;
+        };
+        if let Some(rt) = self.runtime.as_ref() {
+            let decision = if allow {
+                PermissionDecision::Allow {
+                    media_mask: req.requested_permissions,
+                }
+            } else {
+                PermissionDecision::Deny
+            };
+            let _ = rt.resolve_permission(req.id, decision);
+        }
+        self.sync_tab_visibility();
+    }
+
+    /// Resolves the front-most pending server SSL certificate error prompt (if any).
+    pub fn resolve_front_certificate(&mut self, accept: bool) {
+        let Some(req) = self.pending_certificates.pop_front() else {
+            return;
+        };
+        if let Some(rt) = self.runtime.as_ref() {
+            let decision = if accept {
+                CertificateDecision::Accept {
+                    certificate_index: None,
+                }
+            } else {
+                CertificateDecision::Cancel
+            };
+            let _ = rt.resolve_certificate(req.id, decision);
+        }
+        self.sync_tab_visibility();
+    }
+
+    /// Exports `tab_id` (or active tab when `None`) to a PDF file.
+    pub fn print_to_pdf(
+        &self,
+        tab_id: Option<u64>,
+        destination: PathBuf,
+        options: PdfExportOptions,
+    ) -> Result<PdfExportTicket, HostCapabilityError> {
+        let rt = self.runtime.as_ref().ok_or(HostCapabilityError::NotReady)?;
+        let tab = tab_id
+            .and_then(|id| self.tab(id))
+            .or_else(|| self.active_tab())
+            .ok_or(HostCapabilityError::BrowserClosed)?;
+        rt.print_to_pdf(tab.browser_id, destination, options)
+    }
+
+    /// Opens managed DevTools for `tab_id` (or active tab when `None`).
+    pub fn open_devtools_for_tab(&self, tab_id: Option<u64>) -> Result<(), EngineError> {
+        let rt = self.runtime.as_ref().ok_or(EngineError::NotReady)?;
+        let tab = tab_id
+            .and_then(|id| self.tab(id))
+            .or_else(|| self.active_tab())
+            .ok_or(EngineError::Closed)?;
+        tab.view.open_devtools(rt)
+    }
+
+    /// Closes managed DevTools for `tab_id` (or active tab when `None`).
+    pub fn close_devtools_for_tab(&self, tab_id: Option<u64>) -> Result<(), EngineError> {
+        let rt = self.runtime.as_ref().ok_or(EngineError::NotReady)?;
+        let tab = tab_id
+            .and_then(|id| self.tab(id))
+            .or_else(|| self.active_tab())
+            .ok_or(EngineError::Closed)?;
+        tab.view.close_devtools(rt)
+    }
+
+    /// Starts or advances Find-in-Page for `tab_id` (or active tab when `None`).
+    pub fn find(
+        &self,
+        tab_id: Option<u64>,
+        query: &str,
+        forward: bool,
+        match_case: bool,
+        find_next: bool,
+    ) -> Result<FindOperationId, EngineError> {
+        let rt = self.runtime.as_ref().ok_or(EngineError::NotReady)?;
+        let tab = tab_id
+            .and_then(|id| self.tab(id))
+            .or_else(|| self.active_tab())
+            .ok_or(EngineError::Closed)?;
+        rt.find(tab.browser_id, query, forward, match_case, find_next)
+    }
+
+    /// Stops Find-in-Page for `tab_id` (or active tab when `None`).
+    pub fn stop_finding(
+        &self,
+        tab_id: Option<u64>,
+        clear_selection: bool,
+    ) -> Result<(), EngineError> {
+        let rt = self.runtime.as_ref().ok_or(EngineError::NotReady)?;
+        let tab = tab_id
+            .and_then(|id| self.tab(id))
+            .or_else(|| self.active_tab())
+            .ok_or(EngineError::Closed)?;
+        rt.stop_finding(tab.browser_id, clear_selection)
+    }
+
+    /// Requests main-frame page source for `tab_id` (or active tab when `None`).
+    pub fn view_source(&self, tab_id: Option<u64>) -> Result<SourceOperationId, EngineError> {
+        let rt = self.runtime.as_ref().ok_or(EngineError::NotReady)?;
+        let tab = tab_id
+            .and_then(|id| self.tab(id))
+            .or_else(|| self.active_tab())
+            .ok_or(EngineError::Closed)?;
+        rt.view_source(tab.browser_id)
+    }
+
+    /// Attaches a headless CDP observer to `tab_id` (requires `enable_headless_cdp`).
+    pub fn attach_cdp_observer(
+        &self,
+        tab_id: Option<u64>,
+        observer: Arc<dyn CdpObserver>,
+    ) -> Result<(), HostCapabilityError> {
+        let rt = self.runtime.as_ref().ok_or(HostCapabilityError::NotReady)?;
+        let tab = tab_id
+            .and_then(|id| self.tab(id))
+            .or_else(|| self.active_tab())
+            .ok_or(HostCapabilityError::BrowserClosed)?;
+        rt.attach_cdp_observer(tab.browser_id, observer)
+    }
+
+    /// Detaches the headless CDP observer from `tab_id`.
+    pub fn detach_cdp_observer(&self, tab_id: Option<u64>) -> Result<(), HostCapabilityError> {
+        let rt = self.runtime.as_ref().ok_or(HostCapabilityError::NotReady)?;
+        let tab = tab_id
+            .and_then(|id| self.tab(id))
+            .or_else(|| self.active_tab())
+            .ok_or(HostCapabilityError::BrowserClosed)?;
+        rt.detach_cdp_observer(tab.browser_id)
+    }
+
+    /// Executes a headless CDP method on `tab_id`.
+    pub fn execute_cdp_method(
+        &self,
+        tab_id: Option<u64>,
+        method: impl Into<String>,
+        params_json: Option<String>,
+    ) -> Result<CdpMethodId, HostCapabilityError> {
+        let rt = self.runtime.as_ref().ok_or(HostCapabilityError::NotReady)?;
+        let tab = tab_id
+            .and_then(|id| self.tab(id))
+            .or_else(|| self.active_tab())
+            .ok_or(HostCapabilityError::BrowserClosed)?;
+        rt.execute_cdp_method(tab.browser_id, method, params_json)
+    }
+
+    pub fn pause_download(&self, id: DownloadId) -> Result<(), HostCapabilityError> {
+        let rt = self.runtime.as_ref().ok_or(HostCapabilityError::NotReady)?;
+        rt.pause_download(id)
+    }
+
+    pub fn resume_download(&self, id: DownloadId) -> Result<(), HostCapabilityError> {
+        let rt = self.runtime.as_ref().ok_or(HostCapabilityError::NotReady)?;
+        rt.resume_download(id)
+    }
+
+    pub fn cancel_download(&self, id: DownloadId) -> Result<(), HostCapabilityError> {
+        let rt = self.runtime.as_ref().ok_or(HostCapabilityError::NotReady)?;
+        rt.cancel_download(id)
+    }
+
+    /// Rebuilds the OSR D3D11 capture device for `tab_id` (or active tab when `None`).
+    pub fn recover_gpu_capture(&self, tab_id: Option<u64>) -> Result<CommandId, EngineError> {
+        let tab = tab_id
+            .and_then(|id| self.tab(id))
+            .or_else(|| self.active_tab())
+            .ok_or(EngineError::Closed)?;
+        tab.view.recover_gpu_capture()
+    }
+
+    pub fn visit_cookies(
+        &self,
+        profile: Option<ProfileHandle>,
+        url: Option<String>,
+        include_http_only: bool,
+    ) -> Result<CookieVisitTicket, HostCapabilityError> {
+        let rt = self.runtime.as_ref().ok_or(HostCapabilityError::NotReady)?;
+        let handle = profile.unwrap_or_else(|| rt.default_profile_handle());
+        rt.visit_profile_cookies(handle, url, include_http_only)
+    }
+
+    pub fn set_cookie(
+        &self,
+        profile: Option<ProfileHandle>,
+        url: impl Into<String>,
+        cookie: CookieRecord,
+    ) -> Result<CookieMutationTicket, HostCapabilityError> {
+        let rt = self.runtime.as_ref().ok_or(HostCapabilityError::NotReady)?;
+        let handle = profile.unwrap_or_else(|| rt.default_profile_handle());
+        rt.set_profile_cookie(handle, url, cookie)
+    }
+
+    pub fn delete_cookies(
+        &self,
+        profile: Option<ProfileHandle>,
+        url: Option<String>,
+        cookie_name: Option<String>,
+    ) -> Result<CookieMutationTicket, HostCapabilityError> {
+        let rt = self.runtime.as_ref().ok_or(HostCapabilityError::NotReady)?;
+        let handle = profile.unwrap_or_else(|| rt.default_profile_handle());
+        rt.delete_profile_cookies(handle, url, cookie_name)
+    }
+
+    pub fn set_preference(
+        &self,
+        profile: Option<ProfileHandle>,
+        name: impl Into<String>,
+        value: PreferenceValue,
+    ) -> Result<ProfileActionTicket, HostCapabilityError> {
+        let rt = self.runtime.as_ref().ok_or(HostCapabilityError::NotReady)?;
+        let handle = profile.unwrap_or_else(|| rt.default_profile_handle());
+        rt.set_profile_preference(handle, name, value)
+    }
+
+    pub fn set_proxy(
+        &self,
+        profile: Option<ProfileHandle>,
+        proxy: ProxyConfig,
+    ) -> Result<ProfileActionTicket, HostCapabilityError> {
+        let rt = self.runtime.as_ref().ok_or(HostCapabilityError::NotReady)?;
+        let handle = profile.unwrap_or_else(|| rt.default_profile_handle());
+        rt.set_profile_proxy(handle, proxy)
+    }
+
     fn complete_default_file_dialog(
         &mut self,
         request_id: HostRequestId,
@@ -1705,12 +2254,24 @@ impl CefRuneHost {
         let mut incoming_js: Vec<(u64, String)> = Vec::new();
         let mut new_before_unloads: Vec<(u64, BeforeUnloadPrompt)> = Vec::new();
         let mut closed_tabs: Vec<u64> = Vec::new();
+        let mut gpu_recover_tabs: Vec<u64> = Vec::new();
+        let mut gpu_recovered_tabs: Vec<u64> = Vec::new();
+        let mut renderer_crashed_tabs: Vec<u64> = Vec::new();
 
         for tab in &self.tabs {
             let is_active = Some(tab.id) == active_id;
             let summary = tab.view.poll::<S>(is_active.then_some(&mut *tx));
             if summary.frame_updated || summary.ux_changed {
                 changed = true;
+            }
+            if summary.gpu_device_lost {
+                gpu_recover_tabs.push(tab.id);
+            }
+            if summary.gpu_recovered {
+                gpu_recovered_tabs.push(tab.id);
+            }
+            if summary.renderer_terminated {
+                renderer_crashed_tabs.push(tab.id);
             }
             if let Some(prompt) = summary.before_unload_prompt {
                 new_before_unloads.push((tab.id, prompt));
@@ -1730,6 +2291,60 @@ impl CefRuneHost {
                 browser_id: tab.browser_id,
                 summary,
             });
+        }
+
+        for tab_id in gpu_recovered_tabs {
+            self.gpu_recovery_attempts.remove(&tab_id);
+            self.status_text = "GPU capture recovered".to_owned();
+            changed = true;
+        }
+        if self.config.auto_recover_gpu {
+            let now = Instant::now();
+            for tab_id in gpu_recover_tabs {
+                let can_retry = match self.gpu_recovery_attempts.get(&tab_id) {
+                    None => true,
+                    Some((count, last)) => {
+                        *count < MAX_AUTO_GPU_RECOVERIES
+                            && now.duration_since(*last) >= GPU_RECOVERY_COOLDOWN
+                    }
+                };
+                if can_retry
+                    && let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id)
+                    && tab.view.recover_gpu_capture().is_ok()
+                {
+                    let count = self
+                        .gpu_recovery_attempts
+                        .get(&tab_id)
+                        .map_or(1, |(c, _)| c.saturating_add(1));
+                    self.gpu_recovery_attempts.insert(tab_id, (count, now));
+                    self.status_text = format!("Recovering GPU capture (attempt {count})...");
+                    changed = true;
+                }
+            }
+        }
+        if self.config.auto_recover_renderer {
+            let now = Instant::now();
+            for tab_id in renderer_crashed_tabs {
+                let can_retry = match self.renderer_recovery_attempts.get(&tab_id) {
+                    None => true,
+                    Some((count, last)) => {
+                        *count < MAX_AUTO_RENDERER_RECOVERIES
+                            && now.duration_since(*last) >= RENDERER_RECOVERY_COOLDOWN
+                    }
+                };
+                if can_retry
+                    && let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id)
+                    && tab.view.reload().is_ok()
+                {
+                    let count = self
+                        .renderer_recovery_attempts
+                        .get(&tab_id)
+                        .map_or(1, |(c, _)| c.saturating_add(1));
+                    self.renderer_recovery_attempts.insert(tab_id, (count, now));
+                    self.status_text = format!("Reloading crashed tab (attempt {count})...");
+                    changed = true;
+                }
+            }
         }
 
         for (tab_id, prompt) in new_before_unloads {
@@ -1959,6 +2574,102 @@ impl CefRuneHost {
             }
         }
 
+        let cancelled_auth: Vec<_> = self
+            .default_cap_queues
+            .auth_cancellations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        for id in cancelled_auth {
+            let before = self.pending_auth.len();
+            self.pending_auth.retain(|r| r.id != id);
+            if self.pending_auth.len() != before {
+                changed = true;
+            }
+        }
+        let auth_reqs: Vec<_> = self
+            .default_cap_queues
+            .auth_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        for req in auth_reqs {
+            if rune::is_headless() {
+                if let Some(rt) = self.runtime.as_ref() {
+                    let _ = rt.resolve_auth(req.id, AuthDecision::Cancel);
+                }
+                continue;
+            }
+            self.pending_auth.push_back(req);
+            changed = true;
+        }
+
+        let cancelled_perm: Vec<_> = self
+            .default_cap_queues
+            .permission_cancellations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        for id in cancelled_perm {
+            let before = self.pending_permissions.len();
+            self.pending_permissions.retain(|r| r.id != id);
+            if self.pending_permissions.len() != before {
+                changed = true;
+            }
+        }
+        let perm_reqs: Vec<_> = self
+            .default_cap_queues
+            .permission_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        for req in perm_reqs {
+            if rune::is_headless() {
+                if let Some(rt) = self.runtime.as_ref() {
+                    let _ = rt.resolve_permission(req.id, PermissionDecision::Deny);
+                }
+                continue;
+            }
+            self.pending_permissions.push_back(req);
+            changed = true;
+        }
+
+        let cancelled_certs: Vec<_> = self
+            .default_cap_queues
+            .cert_cancellations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        for id in cancelled_certs {
+            let before = self.pending_certificates.len();
+            self.pending_certificates.retain(|r| r.id != id);
+            if self.pending_certificates.len() != before {
+                changed = true;
+            }
+        }
+        let cert_reqs: Vec<_> = self
+            .default_cap_queues
+            .cert_errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        for req in cert_reqs {
+            if rune::is_headless() {
+                if let Some(rt) = self.runtime.as_ref() {
+                    let _ = rt.resolve_certificate(req.id, CertificateDecision::Cancel);
+                }
+                continue;
+            }
+            self.pending_certificates.push_back(req);
+            changed = true;
+        }
+
         if changed {
             self.sync_tab_visibility();
         }
@@ -2034,6 +2745,24 @@ impl CefRuneHost {
         }
         if let Some((_, bu)) = self.pending_before_unload.front() {
             return Some(render_before_unload_overlay::<S>(bu));
+        }
+        if let Some(auth) = self.pending_auth.front() {
+            return Some(render_auth_overlay::<S>(
+                auth,
+                &self.auth_user_edit,
+                &self.auth_pass_edit,
+            ));
+        }
+        if let Some(perm) = self.pending_permissions.front() {
+            return Some(render_permission_overlay::<S>(perm));
+        }
+        if let Some(cert) = self.pending_certificates.front() {
+            return Some(render_certificate_overlay::<S>(cert));
+        }
+        if let Some(active) = self.active_tab()
+            && active.view.ux().renderer_crashed
+        {
+            return Some(render_renderer_crashed_overlay::<S>(active.id));
         }
         None
     }
@@ -2466,6 +3195,235 @@ fn render_before_unload_overlay<S: CefHostState>(prompt: &BeforeUnloadPrompt) ->
                 s.cef_host_mut().resolve_front_before_unload(true);
             }),
         ],
+    )
+}
+
+fn render_auth_overlay<S: CefHostState>(
+    req: &AuthRequest,
+    user_edit: &TextEdit,
+    pass_edit: &TextEdit,
+) -> El {
+    let title = if req.is_proxy {
+        "Proxy Authentication Required"
+    } else {
+        "Sign In Required"
+    };
+    let fg_dark = Color {
+        r: 0.14,
+        g: 0.15,
+        b: 0.18,
+        a: 1.0,
+    };
+    let fg_muted = Color {
+        r: 0.42,
+        g: 0.45,
+        b: 0.50,
+        a: 1.0,
+    };
+    let input_border = Color {
+        r: 0.78,
+        g: 0.80,
+        b: 0.84,
+        a: 1.0,
+    };
+    let input_bg = Color {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a: 1.0,
+    };
+    let realm_info = if req.realm.is_empty() {
+        format!("{}:{} ({})", req.host, req.port, req.scheme)
+    } else {
+        format!("{}:{} — {} ({})", req.host, req.port, req.realm, req.scheme)
+    };
+    let body = col()
+        .w_full()
+        .gap(8.0)
+        .child(
+            text(realm_info)
+                .font(TextStyle::new(11.5, 400.0))
+                .color(fg_muted),
+        )
+        .child(
+            text_input(user_edit, TextStyle::new(12.0, 400.0))
+                .key("cef-host-auth-user")
+                .label("Username")
+                .single_line()
+                .w_full()
+                .px(8.0)
+                .py(5.0)
+                .radius(4.0)
+                .fill(input_bg)
+                .border(1.0, input_border)
+                .color(fg_dark)
+                .on_edit(|s: &mut S| &mut s.cef_host_mut().auth_user_edit),
+        )
+        .child(
+            text_input(pass_edit, TextStyle::new(12.0, 400.0))
+                .key("cef-host-auth-pass")
+                .label("Password")
+                .single_line()
+                .w_full()
+                .px(8.0)
+                .py(5.0)
+                .radius(4.0)
+                .fill(input_bg)
+                .border(1.0, input_border)
+                .color(fg_dark)
+                .on_edit(|s: &mut S| &mut s.cef_host_mut().auth_pass_edit)
+                .on_submit(|s: &mut S, _tx| {
+                    s.cef_host_mut().resolve_front_auth(true);
+                }),
+        );
+    modal_overlay_shell(
+        "cef-host-auth-dialog",
+        title,
+        body,
+        vec![
+            typed_overlay_btn::<S>("cef-host-auth-cancel", "Cancel", false, |s, _tx| {
+                s.cef_host_mut().resolve_front_auth(false);
+            }),
+            typed_overlay_btn::<S>("cef-host-auth-ok", "Sign In", true, |s, _tx| {
+                s.cef_host_mut().resolve_front_auth(true);
+            }),
+        ],
+    )
+}
+
+fn render_permission_overlay<S: CefHostState>(req: &PermissionRequest) -> El {
+    let fg_dark = Color {
+        r: 0.14,
+        g: 0.15,
+        b: 0.18,
+        a: 1.0,
+    };
+    let fg_muted = Color {
+        r: 0.42,
+        g: 0.45,
+        b: 0.50,
+        a: 1.0,
+    };
+    let body = col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            text(format!("Origin: {}", req.requesting_origin))
+                .font(TextStyle::new(11.5, 400.0))
+                .color(fg_muted),
+        )
+        .child(
+            text(format!("This site is requesting {:?} access.", req.kind))
+                .font(TextStyle::new(12.5, 400.0))
+                .color(fg_dark),
+        );
+    modal_overlay_shell(
+        "cef-host-permission-dialog",
+        "Permission Request",
+        body,
+        vec![
+            typed_overlay_btn::<S>("cef-host-perm-deny", "Deny", false, |s, _tx| {
+                s.cef_host_mut().resolve_front_permission(false);
+            }),
+            typed_overlay_btn::<S>("cef-host-perm-allow", "Allow", true, |s, _tx| {
+                s.cef_host_mut().resolve_front_permission(true);
+            }),
+        ],
+    )
+}
+
+fn render_certificate_overlay<S: CefHostState>(req: &CertificateErrorRequest) -> El {
+    let fg_dark = Color {
+        r: 0.14,
+        g: 0.15,
+        b: 0.18,
+        a: 1.0,
+    };
+    let fg_muted = Color {
+        r: 0.42,
+        g: 0.45,
+        b: 0.50,
+        a: 1.0,
+    };
+    let mut body = col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            text(format!("URL: {}", req.request_url))
+                .font(TextStyle::new(12.0, 500.0))
+                .color(fg_dark),
+        )
+        .child(
+            text(format!(
+                "TLS Error: {} {}",
+                req.cert_error,
+                if req.is_self_signed {
+                    "(self-signed)"
+                } else {
+                    ""
+                }
+            ))
+            .font(TextStyle::new(11.5, 400.0))
+            .color(fg_muted),
+        );
+    if !req.cert_subject.is_empty() || !req.cert_issuer.is_empty() {
+        body = body.child(
+            text(format!(
+                "Subject: {} | Issuer: {}",
+                req.cert_subject, req.cert_issuer
+            ))
+            .font(TextStyle::new(11.0, 400.0))
+            .color(fg_muted),
+        );
+    }
+    if !req.cert_sha256_hex.is_empty() {
+        let preview = &req.cert_sha256_hex[..req.cert_sha256_hex.len().min(32)];
+        body = body.child(
+            text(format!("SHA-256: {preview}..."))
+                .font(TextStyle::new(11.0, 400.0))
+                .color(fg_muted),
+        );
+    }
+    modal_overlay_shell(
+        "cef-host-cert-dialog",
+        "Certificate Warning",
+        body,
+        vec![
+            typed_overlay_btn::<S>("cef-host-cert-cancel", "Go Back", true, |s, _tx| {
+                s.cef_host_mut().resolve_front_certificate(false);
+            }),
+            typed_overlay_btn::<S>("cef-host-cert-accept", "Proceed Anyway", false, |s, _tx| {
+                s.cef_host_mut().resolve_front_certificate(true);
+            }),
+        ],
+    )
+}
+
+fn render_renderer_crashed_overlay<S: CefHostState>(tab_id: u64) -> El {
+    let body = col().w_full().child(
+        text("The renderer process for this tab terminated unexpectedly.")
+            .font(TextStyle::new(12.5, 400.0))
+            .color(Color {
+                r: 0.14,
+                g: 0.15,
+                b: 0.18,
+                a: 1.0,
+            }),
+    );
+    modal_overlay_shell(
+        "cef-host-renderer-crashed",
+        "Page Unresponsive / Crashed",
+        body,
+        vec![typed_overlay_btn::<S>(
+            "cef-host-crash-reload",
+            "Reload Tab",
+            true,
+            move |s, _tx| {
+                if let Some(tab) = s.cef_host().tab(tab_id) {
+                    let _ = tab.view.reload();
+                }
+            },
+        )],
     )
 }
 

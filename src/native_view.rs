@@ -92,7 +92,16 @@ impl RuneNativeCefBrowser {
 
             let mut batch = UxEventBatch::default();
             let inner_ref = &mut *inner;
-            for ev in inner_ref.controller.handle().take_ux_events() {
+            let mut combined = inner_ref.controller.handle().take_ux_events();
+            combined.extend(
+                inner_ref
+                    .controller
+                    .handle()
+                    .take_view_events()
+                    .into_iter()
+                    .filter(crate::events::is_view_lifecycle_or_fault_event),
+            );
+            for ev in combined {
                 inner_ref.async_ops.on_browser_event(&ev);
                 if matches!(ev, BrowserEvent::Closed) {
                     inner_ref.closed = true;
@@ -111,6 +120,10 @@ impl RuneNativeCefBrowser {
             summary.draggable_regions_changed = batch.draggable_regions_changed;
             summary.console_messages = batch.console.clone();
             summary.before_unload_prompt = inner_ref.pending_before_unload;
+            summary.renderer_terminated = batch.renderer_terminated;
+            summary.gpu_device_lost = batch.gpu_device_lost;
+            summary.gpu_recovered = batch.gpu_recovered;
+            summary.gpu_recovery_failed = batch.gpu_recovery_failed;
 
             let mut js_msgs = Vec::new();
             let mut eval_cbs = Vec::new();

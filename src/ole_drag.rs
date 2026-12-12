@@ -604,20 +604,20 @@ pub(crate) fn build_hdrop_bytes(paths: &[String]) -> Vec<u8> {
 
 /// Formats `CFSTR_FILEDESCRIPTORW` (`FILEGROUPDESCRIPTORW`) for one virtual file.
 pub(crate) fn build_file_group_descriptor_w(file: &DraggedFileContents) -> Vec<u8> {
-    let mut desc = FileDescriptorW::default();
-    desc.dw_flags = FD_FILESIZE | FD_PROGRESSUI;
     let size = file.bytes.len() as u64;
-    desc.n_file_size_high = (size >> 32) as u32;
-    desc.n_file_size_low = size as u32;
     let mut name_buf = [0u16; 260];
-    let mut len = 0usize;
-    for unit in file.file_name.encode_utf16() {
+    for (len, unit) in file.file_name.encode_utf16().enumerate() {
         if len + 1 >= name_buf.len() {
             break;
         }
         name_buf[len] = unit;
-        len += 1;
     }
+    let mut desc = FileDescriptorW {
+        dw_flags: FD_FILESIZE | FD_PROGRESSUI,
+        n_file_size_high: (size >> 32) as u32,
+        n_file_size_low: size as u32,
+        ..Default::default()
+    };
     desc.c_file_name = name_buf;
 
     let fgd = FileGroupDescriptorW {
@@ -870,6 +870,7 @@ static IENUM_FORMAT_ETC_VTBL: IEnumFormatEtcVtbl = IEnumFormatEtcVtbl {
 };
 
 impl CefEnumFormatEtc {
+    #[allow(clippy::new_ret_no_self)]
     fn new(formats: Vec<FormatEtc>, index: usize) -> *mut c_void {
         let obj = Box::new(Self {
             vtbl: &IENUM_FORMAT_ETC_VTBL,
@@ -1036,6 +1037,7 @@ static IDATA_OBJECT_VTBL: IDataObjectVtbl = IDataObjectVtbl {
 };
 
 impl CefDataObject {
+    #[allow(clippy::new_ret_no_self)]
     fn new(payload: DraggedPayload) -> *mut c_void {
         let obj = Box::new(Self {
             vtbl: &IDATA_OBJECT_VTBL,
@@ -1444,6 +1446,7 @@ static IDROP_SOURCE_VTBL: IDropSourceVtbl = IDropSourceVtbl {
 };
 
 impl CefDropSource {
+    #[allow(clippy::new_ret_no_self)]
     fn new() -> *mut c_void {
         let obj = Box::new(Self {
             vtbl: &IDROP_SOURCE_VTBL,
@@ -1552,7 +1555,12 @@ fn create_premultiplied_bgra_dib(image: &DragImage) -> Option<ShDragImage> {
     }
     // SAFETY: `bits` points to `w * h * 4` writable bytes inside the newly allocated DIB section.
     let dst = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), expected) };
-    for (out_px, src_px) in dst.chunks_exact_mut(4).zip(image.bgra.chunks_exact(4)) {
+    for (out_px, src_px) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(image.bgra.as_chunks::<4>().0.iter())
+    {
         let a = u32::from(src_px[3]);
         let pre = |c: u8| ((u32::from(c) * a + 127) / 255) as u8;
         out_px[0] = pre(src_px[0]);
@@ -1786,20 +1794,20 @@ pub(crate) fn schedule_outbound_drag(task: OutboundDragTask) {
         (old.task.on_complete)(drag_id, x, y, DragOperationMask::NONE, true);
     }
 
-    if unsafe { PostMessageW(helper_hwnd, WM_APP_RUN_DRAG, id as usize, 0) } == 0 {
-        if let Some(taken) = PENDING_OUTBOUND.with(|slot| {
+    if unsafe { PostMessageW(helper_hwnd, WM_APP_RUN_DRAG, id as usize, 0) } == 0
+        && let Some(taken) = PENDING_OUTBOUND.with(|slot| {
             let mut guard = slot.borrow_mut();
             if guard.as_ref().is_some_and(|s| s.id == id) {
                 guard.take()
             } else {
                 None
             }
-        }) {
-            let drag_id = taken.task.start.drag_id;
-            let x = taken.task.start.x;
-            let y = taken.task.start.y;
-            (taken.task.on_complete)(drag_id, x, y, DragOperationMask::NONE, false);
-        }
+        })
+    {
+        let drag_id = taken.task.start.drag_id;
+        let x = taken.task.start.x;
+        let y = taken.task.start.y;
+        (taken.task.on_complete)(drag_id, x, y, DragOperationMask::NONE, false);
     }
 }
 
@@ -2099,7 +2107,7 @@ unsafe fn extract_hdrop_files(data_obj: *mut c_void) -> Vec<std::path::PathBuf> 
 
 fn decode_utf16_z(bytes: &[u8]) -> String {
     let mut units = Vec::with_capacity(bytes.len() / 2);
-    for chunk in bytes.chunks_exact(2) {
+    for chunk in bytes.as_chunks::<2>().0 {
         let u = u16::from_le_bytes([chunk[0], chunk[1]]);
         if u == 0 {
             break;
@@ -2245,6 +2253,7 @@ impl Drop for CefDropTarget {
 }
 
 impl CefDropTarget {
+    #[allow(clippy::new_ret_no_self)]
     fn new(hwnd: isize) -> *mut c_void {
         let obj = Box::new(Self {
             vtbl: &IDROP_TARGET_VTBL,
@@ -2760,10 +2769,10 @@ unsafe extern "system" fn ole_subclass_proc(
     _id_subclass: usize,
     _ref_data: usize,
 ) -> isize {
-    if msg == WM_NCDESTROY {
-        if let Some(nz) = NonZeroUsize::new(hwnd as usize) {
-            uninstall_win32_ole_drag_hwnd(nz);
-        }
+    if msg == WM_NCDESTROY
+        && let Some(nz) = NonZeroUsize::new(hwnd as usize)
+    {
+        uninstall_win32_ole_drag_hwnd(nz);
     }
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }

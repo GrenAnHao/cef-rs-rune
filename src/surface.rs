@@ -35,6 +35,7 @@ pub fn window_hwnd(window: &rune::WindowHandle) -> Option<NonZeroUsize> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuneSurfaceStats {
     pub gpu_frames_pushed: u64,
+    pub gpu_acquire_fences_attached: u64,
     pub software_frames_pushed: u64,
     pub popup_frames_pushed: u64,
     pub observed_backend: Option<RenderPreference>,
@@ -141,7 +142,7 @@ impl RuneSurfaceTarget {
         last_submitted: &mut u64,
         last_export: &mut Option<D3d12NamedExport>,
         frame: &Arc<OwnedFrame>,
-    ) -> Result<(RenderPreference, (u32, u32)), String> {
+    ) -> Result<(RenderPreference, (u32, u32), bool), String> {
         Self::clear_unsubmitted_export(surface, last_submitted, last_export);
         let submitted_before = surface.counts().0;
         let frame_id = frame.info.sequence;
@@ -155,19 +156,30 @@ impl RuneSurfaceTarget {
                     );
                 };
                 named.note_pushed();
-                let shared = windows::SharedTexture::named(
+                let mut shared = windows::SharedTexture::named(
                     named.texture_name.as_ref(),
                     gpu.width,
                     gpu.height,
                 )
                 .release_fence(named.release_fence_name.as_ref(), named.release_fence_value);
+                let mut attached_acquire = false;
+                if let Some(acq_name) = named.acquire_fence_name.as_ref()
+                    && named.acquire_fence_value > 0
+                {
+                    shared = shared.acquire_fence(acq_name.as_ref(), named.acquire_fence_value);
+                    attached_acquire = true;
+                }
                 if let Err(err) = surface.push_shared(shared, frame_id) {
                     named.clear_if_unsubmitted();
                     return Err(err);
                 }
                 *last_submitted = submitted_before;
                 *last_export = Some(named.clone());
-                Ok((RenderPreference::D3d11Required, (gpu.width, gpu.height)))
+                Ok((
+                    RenderPreference::D3d11Required,
+                    (gpu.width, gpu.height),
+                    attached_acquire,
+                ))
             }
             FramePayload::CpuBgra {
                 buffer,
@@ -199,7 +211,7 @@ impl RuneSurfaceTarget {
                 };
                 surface.push_bytes(byte_frame, frame_id)?;
                 *last_submitted = submitted_before;
-                Ok((RenderPreference::SoftwareRequired, (*width, *height)))
+                Ok((RenderPreference::SoftwareRequired, (*width, *height), false))
             }
         }
     }
@@ -215,7 +227,7 @@ impl SurfaceTarget for RuneSurfaceTarget {
             &mut self.last_view_export,
             &frame,
         ) {
-            Ok((backend, size)) => {
+            Ok((backend, size, attached_acquire)) => {
                 self.last_view_frame = Some(frame);
                 self.stats.view_size = Some(size);
                 self.stats.observed_backend = Some(backend);
@@ -223,6 +235,10 @@ impl SurfaceTarget for RuneSurfaceTarget {
                     RenderPreference::D3d11Required => {
                         self.stats.gpu_frames_pushed =
                             self.stats.gpu_frames_pushed.saturating_add(1);
+                        if attached_acquire {
+                            self.stats.gpu_acquire_fences_attached =
+                                self.stats.gpu_acquire_fences_attached.saturating_add(1);
+                        }
                     }
                     RenderPreference::SoftwareRequired | RenderPreference::Auto => {
                         self.stats.software_frames_pushed =
@@ -413,5 +429,23 @@ mod tests {
             .expect_err("requires named export");
         assert!(err.contains("D3d12NamedExport"));
         assert!(target.stats().last_error.is_some());
+    }
+
+    #[test]
+    fn named_export_with_acquire_fence_preserves_fence_name_and_value() {
+        let pushed_val = Arc::new(AtomicU64::new(0));
+        let export = D3d12NamedExport::new(
+            Arc::from("Local\\test-tex"),
+            Arc::from("Local\\test-rel"),
+            5,
+            Some((0, 1)),
+            pushed_val,
+        )
+        .with_acquire_fence(Arc::from("Local\\test-acq"), 42);
+        assert_eq!(
+            export.acquire_fence_name.as_deref(),
+            Some("Local\\test-acq")
+        );
+        assert_eq!(export.acquire_fence_value, 42);
     }
 }

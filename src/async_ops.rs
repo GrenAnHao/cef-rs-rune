@@ -200,7 +200,7 @@ impl TimerWheel {
             };
             let _ = std::thread::Builder::new()
                 .name("cef-rs-rune-async-timer".into())
-                .spawn(|| Self::run_loop());
+                .spawn(Self::run_loop);
             wheel
         })
     }
@@ -707,6 +707,7 @@ impl AsyncOpLedger {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     pub fn begin_frame_text(
         self: &Arc<Self>,
         timeout: Option<Duration>,
@@ -757,6 +758,7 @@ impl AsyncOpLedger {
         true
     }
 
+    #[allow(clippy::type_complexity)]
     pub fn begin_screenshot(
         self: &Arc<Self>,
         timeout: Option<Duration>,
@@ -793,6 +795,7 @@ impl AsyncOpLedger {
         Ok((id, Arc::clone(&slot), AsyncOpFuture::from_slot(slot)))
     }
 
+    #[allow(clippy::type_complexity)]
     pub fn begin_screenshot_bgra(
         self: &Arc<Self>,
         timeout: Option<Duration>,
@@ -958,7 +961,7 @@ pub fn encode_bgra_to_png(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8
         )));
     }
     let mut rgba = Vec::with_capacity(expected);
-    for px in bgra.chunks_exact(4) {
+    for px in bgra.as_chunks::<4>().0 {
         rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
     }
     let mut out = Vec::new();
@@ -983,7 +986,7 @@ pub fn decode_png_to_bgra(png: &[u8]) -> Result<ScreenshotBgra, AsyncOpError> {
         .map_err(|e| AsyncOpError::DecodeFailed(e.to_string()))?
         .into_rgba8();
     let mut bgra = Vec::with_capacity((width as usize) * (height as usize) * 4);
-    for px in rgba.as_raw().chunks_exact(4) {
+    for px in rgba.as_raw().as_chunks::<4>().0 {
         bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
     }
     Ok(ScreenshotBgra {
@@ -996,7 +999,7 @@ pub fn decode_png_to_bgra(png: &[u8]) -> Result<ScreenshotBgra, AsyncOpError> {
 /// Zero-dependency RFC-4648 base64 decoder.
 pub fn decode_base64(input: &str) -> Result<Vec<u8>, AsyncOpError> {
     let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if clean.len() % 4 != 0 {
+    if !clean.len().is_multiple_of(4) {
         return Err(AsyncOpError::DecodeFailed("invalid base64 length".into()));
     }
     if clean.is_empty() {
@@ -1015,7 +1018,7 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, AsyncOpError> {
         }
     };
     let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for (idx, chunk) in clean.chunks_exact(4).enumerate() {
+    for (idx, chunk) in clean.as_chunks::<4>().0.iter().enumerate() {
         let is_last = (idx + 1) * 4 == clean.len();
         if chunk[0] == b'=' || chunk[1] == b'=' {
             return Err(AsyncOpError::DecodeFailed(

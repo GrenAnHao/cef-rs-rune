@@ -462,7 +462,7 @@ impl CefRuneBrowser {
     /// Polls CEF frames, UX events, JS events, async ops, and pending context menus.
     ///
     /// Call this inside `AppSpec::poll` (passing `Some(tx)`) or before rendering.
-    pub fn poll<S: 'static>(&self, mut tx: Option<&mut Tx>) -> BrowserPollSummary {
+    pub fn poll<S: 'static>(&self, tx: Option<&mut Tx>) -> BrowserPollSummary {
         let mut summary = BrowserPollSummary::default();
         let (
             mut callbacks,
@@ -509,6 +509,14 @@ impl CefRuneBrowser {
             let mut batch = UxEventBatch::default();
             let mut ux_events = std::mem::take(&mut inner.deferred_ux_events);
             ux_events.extend(inner.pipeline.handle().take_ux_events());
+            ux_events.extend(
+                inner
+                    .pipeline
+                    .handle()
+                    .take_view_events()
+                    .into_iter()
+                    .filter(crate::events::is_view_lifecycle_or_fault_event),
+            );
             for ev in ux_events {
                 inner.async_ops.on_browser_event(&ev);
                 if matches!(ev, BrowserEvent::Closed) {
@@ -541,6 +549,10 @@ impl CefRuneBrowser {
             summary.draggable_regions_changed = batch.draggable_regions_changed;
             summary.console_messages = batch.console.clone();
             summary.before_unload_prompt = inner.pending_before_unload;
+            summary.renderer_terminated = batch.renderer_terminated;
+            summary.gpu_device_lost = batch.gpu_device_lost;
+            summary.gpu_recovered = batch.gpu_recovered;
+            summary.gpu_recovery_failed = batch.gpu_recovery_failed;
 
             let mut js_msgs = Vec::new();
             let mut eval_cbs = Vec::new();
@@ -653,7 +665,7 @@ impl CefRuneBrowser {
             &eval_cbs,
         );
 
-        if let Some(tx_mut) = tx.as_deref_mut() {
+        if let Some(tx_mut) = tx {
             if let Some(presenter) = menu.as_mut() {
                 presenter.flush_pending::<S>(tx_mut, view_origin, scale, owner_hwnd);
             }
@@ -1366,6 +1378,13 @@ impl CefRuneBrowser {
 
     pub fn go_back(&self) -> Result<CommandId, EngineError> {
         self.handle().submit(BrowserCommand::Back)
+    }
+
+    /// Rebuilds the OSR D3D11 capture device and shared texture pool after a GPU
+    /// device-loss (`DeviceRemoved`) fault and triggers a fresh repaint.
+    pub fn recover_gpu_capture(&self) -> Result<CommandId, EngineError> {
+        self.inner.borrow_mut().target.clear_view();
+        self.handle().submit(BrowserCommand::RecoverGpuCapture)
     }
 
     pub fn go_forward(&self) -> Result<CommandId, EngineError> {
