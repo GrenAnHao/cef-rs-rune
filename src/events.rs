@@ -87,6 +87,24 @@ pub struct BeforeUnloadPrompt {
     pub is_reload: bool,
 }
 
+/// Binary shared-memory IPC frame delivered from `window.rustCef.postBinary(...)`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BinaryMessageItem {
+    pub origin: String,
+    pub channel: String,
+    pub payload: Vec<u8>,
+}
+
+impl std::fmt::Debug for BinaryMessageItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BinaryMessageItem")
+            .field("origin", &self.origin)
+            .field("channel", &self.channel)
+            .field("payload_bytes", &self.payload.len())
+            .finish()
+    }
+}
+
 /// Summary returned from [`crate::CefRuneBrowser::poll`] and [`crate::RuneNativeCefBrowser::poll`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BrowserPollSummary {
@@ -100,6 +118,7 @@ pub struct BrowserPollSummary {
     pub draggable_regions_changed: bool,
     pub console_messages: Vec<ConsoleLogItem>,
     pub js_messages: Vec<String>,
+    pub binary_messages: Vec<BinaryMessageItem>,
     pub eval_completed: Vec<(EvalRequestId, EvalOutcome)>,
     pub renderer_terminated: bool,
     pub gpu_device_lost: bool,
@@ -124,6 +143,7 @@ pub struct RuneBrowserCallbacks {
     pub on_popup_requested: Option<Box<dyn FnMut(PopupRequest)>>,
     pub on_console_message: Option<Box<dyn FnMut(ConsoleLogItem)>>,
     pub on_js_message: Option<Box<dyn FnMut(String)>>,
+    pub on_binary_message: Option<Box<dyn FnMut(&str, &[u8])>>,
     pub on_eval_completed: Option<Box<dyn FnMut(EvalRequestId, EvalOutcome)>>,
     pub on_take_focus: Option<Box<dyn FnMut(bool)>>,
     pub on_before_unload: Option<Box<dyn FnMut(BeforeUnloadPrompt)>>,
@@ -286,6 +306,7 @@ pub(crate) fn invoke_ux_callbacks(
     draggable_regions: &[DraggableRegionRect],
     before_unload: Option<BeforeUnloadPrompt>,
     js_msgs: &[String],
+    binary_msgs: &[BinaryMessageItem],
     eval_cbs: &[(EvalRequestId, EvalOutcome)],
 ) {
     if let Some(addr) = batch.address.as_deref()
@@ -336,6 +357,11 @@ pub(crate) fn invoke_ux_callbacks(
     if let Some(cb) = callbacks.on_js_message.as_mut() {
         for msg in js_msgs {
             cb(msg.clone());
+        }
+    }
+    if let Some(cb) = callbacks.on_binary_message.as_mut() {
+        for item in binary_msgs {
+            cb(&item.channel, &item.payload);
         }
     }
     if let Some(cb) = callbacks.on_eval_completed.as_mut() {

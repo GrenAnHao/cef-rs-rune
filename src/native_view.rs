@@ -77,7 +77,15 @@ impl RuneNativeCefBrowser {
 
     pub fn poll(&self) -> BrowserPollSummary {
         let mut summary = BrowserPollSummary::default();
-        let (mut callbacks, batch, draggable_regions, js_msgs, eval_cbs, before_unload_cb) = {
+        let (
+            mut callbacks,
+            batch,
+            draggable_regions,
+            js_msgs,
+            binary_msgs,
+            eval_cbs,
+            before_unload_cb,
+        ) = {
             let Ok(mut inner) = self.inner.try_borrow_mut() else {
                 return summary;
             };
@@ -126,6 +134,7 @@ impl RuneNativeCefBrowser {
             summary.gpu_recovery_failed = batch.gpu_recovery_failed;
 
             let mut js_msgs = Vec::new();
+            let mut binary_msgs = Vec::new();
             let mut eval_cbs = Vec::new();
             let js_events = inner_ref.controller.handle().take_js_events();
             summary.js_events = js_events.len();
@@ -133,6 +142,17 @@ impl RuneNativeCefBrowser {
                 match ev {
                     BrowserEvent::JsMessageReceived { payload_json, .. } => {
                         js_msgs.push(payload_json);
+                    }
+                    BrowserEvent::BinaryMessageReceived {
+                        origin,
+                        channel,
+                        payload,
+                    } => {
+                        binary_msgs.push(crate::events::BinaryMessageItem {
+                            origin,
+                            channel,
+                            payload,
+                        });
                     }
                     BrowserEvent::EvalCompleted { id, outcome } => {
                         inner_ref.async_ops.on_eval_completed(id, &outcome);
@@ -142,6 +162,7 @@ impl RuneNativeCefBrowser {
                 }
             }
             summary.js_messages = js_msgs.clone();
+            summary.binary_messages = binary_msgs.clone();
             summary.eval_completed = eval_cbs.clone();
 
             let before_unload_cb = if summary.ux_changed {
@@ -156,6 +177,7 @@ impl RuneNativeCefBrowser {
                 batch,
                 draggable_regions,
                 js_msgs,
+                binary_msgs,
                 eval_cbs,
                 before_unload_cb,
             )
@@ -167,6 +189,7 @@ impl RuneNativeCefBrowser {
             &draggable_regions,
             before_unload_cb,
             &js_msgs,
+            &binary_msgs,
             &eval_cbs,
         );
 
@@ -377,6 +400,18 @@ impl RuneNativeCefBrowser {
     ) -> Result<CommandId, EngineError> {
         self.handle().submit(BrowserCommand::PostJsMessage {
             payload_json: payload_json.into(),
+        })
+    }
+
+    /// Sends a zero-copy shared-memory binary payload to `window.rustCef.onBinaryMessage`.
+    pub fn post_binary_message(
+        &self,
+        channel: impl Into<String>,
+        payload: Vec<u8>,
+    ) -> Result<CommandId, EngineError> {
+        self.handle().submit(BrowserCommand::PostBinaryMessage {
+            channel: channel.into(),
+            payload,
         })
     }
 

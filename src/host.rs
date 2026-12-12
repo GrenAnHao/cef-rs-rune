@@ -17,11 +17,12 @@ use std::{
 };
 
 use cef_rs_core::{
+    accessibility::{AxBounds, AxRole, AxTreeSnapshot},
     contracts::{
-        BrowserConfig, BrowserId, BrowserOptions, BrowserSurfaceMode, NativeChildHwndConfig,
-        PixelRect, ProfileConfig, ProfileHandle, ProfileStorage, RenderPreference, RuntimeConfig,
-        RuntimeFiles, RuntimeSettings, SharedTextureExportMode, ThreadMode, TrustedContentPolicy,
-        Viewport,
+        BrowserConfig, BrowserId, BrowserOptions, BrowserSurfaceMode, CefFeatureState,
+        NativeChildHwndConfig, PixelRect, ProfileConfig, ProfileHandle, ProfileStorage,
+        RenderPreference, RuntimeConfig, RuntimeFiles, RuntimeSettings, SharedTextureExportMode,
+        ThreadMode, TrustedContentPolicy, Viewport,
     },
     custom_schemes::{CustomSchemeConfig, ResourceInterceptor},
     find::FindOperationId,
@@ -36,14 +37,14 @@ use cef_rs_core::{
         PreKeyFilter, PreferenceValue, ProtocolExecutionFilter, ProxyConfig, RedactedSecret,
         SetFocusFilter, validate_download_destination,
     },
-    js_bridge::{EvalRequestId, JsBridgeConfig, JsFrameScope, MAX_JS_PAYLOAD_BYTES},
+    js_bridge::{EvalRequestId, JsBridgeConfig, JsFrameScope, MAX_JS_PAYLOAD_BYTES, PreloadScript},
     menu::MenuLimits,
     menu_context::MenuContextLimits,
     outbound_drag::OutboundDragPolicy,
     ports::{
-        BrowserEventEnvelope, BrowserEventSink, CloseMode, CloseTicket, CommandId, DiagnosticEvent,
-        DiagnosticsSink, EngineError, FrameSink, OwnedFrame, PublishResult, RequestId,
-        UiDispatcher,
+        BrowserCommand, BrowserEventEnvelope, BrowserEventSink, CloseMode, CloseTicket, CommandId,
+        DiagnosticEvent, DiagnosticsSink, EngineError, FrameSink, OwnedFrame, PublishResult,
+        RequestId, UiDispatcher,
     },
     source_view::SourceOperationId,
 };
@@ -51,8 +52,10 @@ use cef_rs_runtime::runtime::{
     Runtime, RuntimeServices, ShutdownStatus, ShutdownTicket, StartError,
 };
 use cef_rs_runtime::{
-    CookieMutationTicket, CookieVisitTicket, PdfExportTicket, ProfileActionTicket,
+    CookieMutationTicket, CookieVisitTicket, NavigationHistoryTicket, PdfExportTicket,
+    ProfileActionTicket,
 };
+
 use rune::{
     App, AppSpec, CloseResponse, Color, CpuFirst, Cx, El, FileDialogOptions, Ime, TextEdit,
     TextStyle, Tx, Waker, col, el, row, text, text_input,
@@ -218,6 +221,8 @@ pub struct CefHostConfig {
     pub allow_chrome_internal_urls: bool,
     pub js_bridge: Option<JsBridgeConfig>,
     pub js_bridge_allow_subframes: bool,
+    /// Document-start preload scripts attached to every tab's JS bridge config.
+    pub preload_scripts: Vec<PreloadScript>,
     pub popup_policy: PopupPolicy,
     pub enable_tooltip_events: bool,
     pub enable_outbound_drag: bool,
@@ -264,6 +269,7 @@ impl CefHostConfig {
             allow_chrome_internal_urls: false,
             js_bridge: None,
             js_bridge_allow_subframes: false,
+            preload_scripts: Vec::new(),
             popup_policy: PopupPolicy::Auto,
             enable_tooltip_events: true,
             enable_outbound_drag: true,
@@ -385,6 +391,20 @@ impl CefHostConfig {
     #[must_use]
     pub fn with_js_bridge_allow_subframes(mut self, allow: bool) -> Self {
         self.js_bridge_allow_subframes = allow;
+        self
+    }
+
+    /// Registers a document-start preload script evaluated in allowed origins
+    /// immediately after `window.rustCef` initialization and before page scripts run.
+    #[must_use]
+    pub fn with_preload_script(
+        mut self,
+        name: impl Into<String>,
+        script: impl Into<String>,
+        main_frame_only: bool,
+    ) -> Self {
+        self.preload_scripts
+            .push(PreloadScript::new(name, script, main_frame_only));
         self
     }
 
@@ -686,6 +706,17 @@ impl CefHostView {
         }
     }
 
+    pub fn post_binary_message(
+        &self,
+        channel: impl Into<String>,
+        payload: Vec<u8>,
+    ) -> Result<CommandId, EngineError> {
+        match self {
+            Self::Osr(b) => b.post_binary_message(channel, payload),
+            Self::Native(n) => n.post_binary_message(channel, payload),
+        }
+    }
+
     pub fn load_url_with_post_data(
         &self,
         url: impl Into<String>,
@@ -765,6 +796,57 @@ pub struct CefHostTabPoll {
     pub tab_id: u64,
     pub browser_id: BrowserId,
     pub summary: BrowserPollSummary,
+}
+
+/// Semantic accessibility node match with resolved DIP bounds for UIA / automation queries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AxNodeMatch {
+    pub id: i32,
+    pub role: AxRole,
+    pub name: String,
+    pub value: String,
+    pub description: String,
+    pub focusable: bool,
+    pub checked: Option<bool>,
+    pub bounds: Option<AxBounds>,
+}
+
+/// Filters an [`AxTreeSnapshot`] by optional role and case-insensitive name substring,
+/// resolving each node's accumulated offset-container DIP bounds.
+#[must_use]
+pub fn query_ax_snapshot(
+    snapshot: &AxTreeSnapshot,
+    role: Option<AxRole>,
+    name_contains: Option<&str>,
+) -> Vec<AxNodeMatch> {
+    let needle = name_contains.map(str::to_ascii_lowercase);
+    let mut out = Vec::new();
+    for node in snapshot.nodes.values() {
+        if node.ignored {
+            continue;
+        }
+        if let Some(expected) = role
+            && node.role != expected
+        {
+            continue;
+        }
+        if let Some(ref q) = needle
+            && !node.name.to_ascii_lowercase().contains(q)
+        {
+            continue;
+        }
+        out.push(AxNodeMatch {
+            id: node.id,
+            role: node.role,
+            name: node.name.clone(),
+            value: node.value.clone(),
+            description: node.description.clone(),
+            focusable: node.focusable,
+            checked: node.checked,
+            bounds: snapshot.resolved_bounds(node.id),
+        });
+    }
+    out
 }
 
 /// Download item tracked by [`CefRuneHost`]'s built-in desktop download handler.
@@ -1731,9 +1813,14 @@ impl CefRuneHost {
                     cfg.allowed_origins.push(origin);
                 }
             }
+            for preload in &self.config.preload_scripts {
+                if !cfg.preload_scripts.iter().any(|p| p.name == preload.name) {
+                    cfg.preload_scripts.push(preload.clone());
+                }
+            }
             return Some(cfg);
         }
-        if self.js_repository.is_some() {
+        if self.js_repository.is_some() || !self.config.preload_scripts.is_empty() {
             let mut origins: Vec<String> = self
                 .config
                 .custom_schemes
@@ -1749,6 +1836,7 @@ impl CefRuneHost {
                 enabled: true,
                 allowed_origins: origins,
                 max_message_bytes: MAX_JS_PAYLOAD_BYTES,
+                preload_scripts: self.config.preload_scripts.clone(),
                 ..Default::default()
             });
         }
@@ -2172,6 +2260,101 @@ impl CefRuneHost {
         let rt = self.runtime.as_ref().ok_or(HostCapabilityError::NotReady)?;
         let handle = profile.unwrap_or_else(|| rt.default_profile_handle());
         rt.set_profile_proxy(handle, proxy)
+    }
+
+    pub fn clear_http_auth_credentials(
+        &self,
+        profile: Option<ProfileHandle>,
+    ) -> Result<ProfileActionTicket, HostCapabilityError> {
+        let rt = self.runtime.as_ref().ok_or(HostCapabilityError::NotReady)?;
+        let handle = profile.unwrap_or_else(|| rt.default_profile_handle());
+        rt.clear_profile_http_auth_credentials(handle)
+    }
+
+    pub fn clear_certificate_exceptions(
+        &self,
+        profile: Option<ProfileHandle>,
+    ) -> Result<ProfileActionTicket, HostCapabilityError> {
+        let rt = self.runtime.as_ref().ok_or(HostCapabilityError::NotReady)?;
+        let handle = profile.unwrap_or_else(|| rt.default_profile_handle());
+        rt.clear_profile_certificate_exceptions(handle)
+    }
+
+    pub fn close_connections(
+        &self,
+        profile: Option<ProfileHandle>,
+    ) -> Result<ProfileActionTicket, HostCapabilityError> {
+        let rt = self.runtime.as_ref().ok_or(HostCapabilityError::NotReady)?;
+        let handle = profile.unwrap_or_else(|| rt.default_profile_handle());
+        rt.close_profile_connections(handle)
+    }
+
+    /// Queries the navigation history stack of `tab_id` (or active tab when `None`).
+    pub fn get_navigation_entries(
+        &self,
+        tab_id: Option<u64>,
+        current_only: bool,
+    ) -> Result<NavigationHistoryTicket, HostCapabilityError> {
+        let rt = self.runtime.as_ref().ok_or(HostCapabilityError::NotReady)?;
+        let tab = tab_id
+            .and_then(|id| self.tab(id))
+            .or_else(|| self.active_tab())
+            .ok_or(HostCapabilityError::BrowserClosed)?;
+        rt.get_navigation_entries(tab.browser_id, current_only)
+    }
+
+    /// Sends a zero-copy shared-memory binary payload to `tab_id` (or active tab when `None`).
+    pub fn post_binary_message(
+        &self,
+        tab_id: Option<u64>,
+        channel: impl Into<String>,
+        payload: Vec<u8>,
+    ) -> Result<CommandId, EngineError> {
+        let tab = tab_id
+            .and_then(|id| self.tab(id))
+            .or_else(|| self.active_tab())
+            .ok_or(EngineError::Closed)?;
+        tab.view.post_binary_message(channel, payload)
+    }
+
+    /// Enables or disables CEF accessibility tree updates for `tab_id`.
+    pub fn set_accessibility_state(
+        &self,
+        tab_id: Option<u64>,
+        state: CefFeatureState,
+    ) -> Result<CommandId, EngineError> {
+        let tab = tab_id
+            .and_then(|id| self.tab(id))
+            .or_else(|| self.active_tab())
+            .ok_or(EngineError::Closed)?;
+        tab.view
+            .handle()
+            .submit(BrowserCommand::SetAccessibilityState(state))
+    }
+
+    /// Returns the latest bounded accessibility tree snapshot for `tab_id`.
+    #[must_use]
+    pub fn ax_tree_snapshot(&self, tab_id: Option<u64>) -> Option<AxTreeSnapshot> {
+        let rt = self.runtime.as_ref()?;
+        let tab = tab_id
+            .and_then(|id| self.tab(id))
+            .or_else(|| self.active_tab())?;
+        rt.ax_tree_slot(tab.browser_id).ok()?.snapshot()
+    }
+
+    /// Semantic query over the active accessibility tree snapshot for `tab_id`,
+    /// returning matched nodes with resolved DIP bounds.
+    #[must_use]
+    pub fn query_ax_nodes(
+        &self,
+        tab_id: Option<u64>,
+        role: Option<AxRole>,
+        name_contains: Option<&str>,
+    ) -> Vec<AxNodeMatch> {
+        let Some(snapshot) = self.ax_tree_snapshot(tab_id) else {
+            return Vec::new();
+        };
+        query_ax_snapshot(&snapshot, role, name_contains)
     }
 
     fn complete_default_file_dialog(
@@ -3536,5 +3719,99 @@ mod tests {
         let custom_ptr = Arc::as_ptr(custom.file_dialog.as_ref().unwrap());
         let merged_ptr = Arc::as_ptr(merged.file_dialog.as_ref().unwrap());
         assert!(std::ptr::addr_eq(custom_ptr, merged_ptr));
+    }
+
+    #[test]
+    fn host_config_with_preload_script_populates_effective_js_bridge() {
+        let cfg = CefHostConfig::new("https://example.invalid").with_preload_script(
+            "boot.js",
+            "globalThis.__PRELOADED__ = true;",
+            true,
+        );
+        let host = CefRuneHost::new(cfg);
+        let eff = host
+            .effective_js_bridge_config()
+            .expect("js bridge enabled");
+        assert!(eff.enabled);
+        assert_eq!(eff.preload_scripts.len(), 1);
+        assert_eq!(eff.preload_scripts[0].name, "boot.js");
+        assert!(eff.preload_scripts[0].main_frame_only);
+    }
+
+    #[test]
+    fn query_ax_snapshot_filters_by_role_and_name_and_resolves_bounds() {
+        use cef_rs_core::accessibility::{AxNodeUpdate, AxTreeDelta, AxTreeState};
+
+        let mut tree = AxTreeState::new();
+        tree.apply_delta(AxTreeDelta {
+            tree_id: "main".into(),
+            node_id_to_clear: None,
+            root_id: Some(1),
+            focus_id: Some(2),
+            nodes: vec![
+                AxNodeUpdate {
+                    id: 1,
+                    role: AxRole::RootWebArea,
+                    name: "Doc".into(),
+                    value: String::new(),
+                    description: String::new(),
+                    bounds: AxBounds {
+                        x: 10.0,
+                        y: 20.0,
+                        width: 800.0,
+                        height: 600.0,
+                    },
+                    offset_container_id: None,
+                    child_ids: vec![2, 3],
+                    focusable: false,
+                    ignored: false,
+                    checked: None,
+                },
+                AxNodeUpdate {
+                    id: 2,
+                    role: AxRole::Button,
+                    name: "Submit Order".into(),
+                    value: String::new(),
+                    description: "Confirms purchase".into(),
+                    bounds: AxBounds {
+                        x: 5.0,
+                        y: 8.0,
+                        width: 120.0,
+                        height: 36.0,
+                    },
+                    offset_container_id: Some(1),
+                    child_ids: Vec::new(),
+                    focusable: true,
+                    ignored: false,
+                    checked: None,
+                },
+                AxNodeUpdate {
+                    id: 3,
+                    role: AxRole::Button,
+                    name: "Hidden".into(),
+                    value: String::new(),
+                    description: String::new(),
+                    bounds: AxBounds::default(),
+                    offset_container_id: Some(1),
+                    child_ids: Vec::new(),
+                    focusable: false,
+                    ignored: true,
+                    checked: None,
+                },
+            ],
+        });
+        let snap = tree.snapshot();
+        let hits = query_ax_snapshot(&snap, Some(AxRole::Button), Some("submit"));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, 2);
+        assert_eq!(
+            hits[0].bounds,
+            Some(AxBounds {
+                x: 15.0,
+                y: 28.0,
+                width: 120.0,
+                height: 36.0,
+            })
+        );
     }
 }

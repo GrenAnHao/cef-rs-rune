@@ -39,7 +39,7 @@ pub use async_ops::{
 #[cfg(target_os = "windows")]
 pub use browser::CefRuneBrowser;
 #[cfg(target_os = "windows")]
-pub use compose::CefRuneCompositor;
+pub use compose::{CefRuneCompositor, PRIMARY_SURFACE_KEY};
 #[cfg(target_os = "windows")]
 pub use cursor::rune_cursor_for;
 #[cfg(target_os = "windows")]
@@ -48,15 +48,15 @@ pub use dispatcher::RuneUiDispatcher;
 pub use dpi_guard::{install_win32_dpi_drag_guard, install_win32_dpi_drag_guard_hwnd};
 #[cfg(target_os = "windows")]
 pub use events::{
-    BeforeUnloadPrompt, BrowserPollSummary, BrowserUxState, ConsoleLogItem, FindUiState,
-    RuneBrowserCallbacks, SourceViewState,
+    BeforeUnloadPrompt, BinaryMessageItem, BrowserPollSummary, BrowserUxState, ConsoleLogItem,
+    FindUiState, RuneBrowserCallbacks, SourceViewState,
 };
 #[cfg(target_os = "windows")]
 pub use host::{
-    CefDesktopDefaults, CefHostConfig, CefHostState, CefHostSurfaceMode, CefHostTab,
+    AxNodeMatch, CefDesktopDefaults, CefHostConfig, CefHostState, CefHostSurfaceMode, CefHostTab,
     CefHostTabPoll, CefHostView, CefRuneHost, HostDownloadItem, build_cef_app,
-    cap_file_dialog_paths, parse_accept_filters, run_browser_app, sanitize_download_filename,
-    unique_download_path,
+    cap_file_dialog_paths, parse_accept_filters, query_ax_snapshot, run_browser_app,
+    sanitize_download_filename, unique_download_path,
 };
 #[cfg(target_os = "windows")]
 pub use js_repository::{
