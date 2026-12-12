@@ -254,7 +254,7 @@ cargo install --locked --git https://github.com/GrenAnHao/cef-rs-rune --rev <com
 | :--- | :--- |
 | **CEF SDK** | `156.0.31` |
 | **`cef-rs`** | `7b6bf84e76e919790bd61df077e29dc4132eb5e2` |
-| **`cef-rs-component`** | `9ddc3a795b8c83d312053d1353505978834a5c75` |
+| **`cef-rs-component`** | `be22e2e7873ac1ca899eefa7b1d7500225329fda` |
 | **`rune`** | `ad96031c446920414335fa83d6bab767a2e0927b` |
 
 ---

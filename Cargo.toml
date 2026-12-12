@@ -13,10 +13,10 @@ default-members = [
 ]
 
 [workspace.dependencies]
-cef-rs-core = { git = "https://github.com/GrenAnHao/cef-rs-component", rev = "9ddc3a795b8c83d312053d1353505978834a5c75" }
-cef-rs-runtime = { git = "https://github.com/GrenAnHao/cef-rs-component", rev = "9ddc3a795b8c83d312053d1353505978834a5c75" }
-cef-rs-ui = { git = "https://github.com/GrenAnHao/cef-rs-component", rev = "9ddc3a795b8c83d312053d1353505978834a5c75" }
-cef-rs-component = { git = "https://github.com/GrenAnHao/cef-rs-component", rev = "9ddc3a795b8c83d312053d1353505978834a5c75" }
+cef-rs-core = { git = "https://github.com/GrenAnHao/cef-rs-component", rev = "be22e2e7873ac1ca899eefa7b1d7500225329fda" }
+cef-rs-runtime = { git = "https://github.com/GrenAnHao/cef-rs-component", rev = "be22e2e7873ac1ca899eefa7b1d7500225329fda" }
+cef-rs-ui = { git = "https://github.com/GrenAnHao/cef-rs-component", rev = "be22e2e7873ac1ca899eefa7b1d7500225329fda" }
+cef-rs-component = { git = "https://github.com/GrenAnHao/cef-rs-component", rev = "be22e2e7873ac1ca899eefa7b1d7500225329fda" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "ad96031c446920414335fa83d6bab767a2e0927b" }
 rune-core = { git = "https://github.com/anomalyco/rune", rev = "ad96031c446920414335fa83d6bab767a2e0927b" }
 rune-media = { git = "https://github.com/anomalyco/rune", rev = "ad96031c446920414335fa83d6bab767a2e0927b" }

@@ -633,7 +633,7 @@ dependencies = [
 [[package]]
 name = "cef-rs-component"
 version = "0.1.0"
-source = "git+https://github.com/GrenAnHao/cef-rs-component?rev=9ddc3a795b8c83d312053d1353505978834a5c75#9ddc3a795b8c83d312053d1353505978834a5c75"
+source = "git+https://github.com/GrenAnHao/cef-rs-component?rev=be22e2e7873ac1ca899eefa7b1d7500225329fda#be22e2e7873ac1ca899eefa7b1d7500225329fda"
 dependencies = [
  "cef-rs-core",
  "cef-rs-runtime",
@@ -643,7 +643,7 @@ dependencies = [
 [[package]]
 name = "cef-rs-core"
 version = "0.1.0"
-source = "git+https://github.com/GrenAnHao/cef-rs-component?rev=9ddc3a795b8c83d312053d1353505978834a5c75#9ddc3a795b8c83d312053d1353505978834a5c75"
+source = "git+https://github.com/GrenAnHao/cef-rs-component?rev=be22e2e7873ac1ca899eefa7b1d7500225329fda#be22e2e7873ac1ca899eefa7b1d7500225329fda"
 
 [[package]]
 name = "cef-rs-rune"
@@ -700,7 +700,7 @@ dependencies = [
 [[package]]
 name = "cef-rs-runtime"
 version = "0.1.0"
-source = "git+https://github.com/GrenAnHao/cef-rs-component?rev=9ddc3a795b8c83d312053d1353505978834a5c75#9ddc3a795b8c83d312053d1353505978834a5c75"
+source = "git+https://github.com/GrenAnHao/cef-rs-component?rev=be22e2e7873ac1ca899eefa7b1d7500225329fda#be22e2e7873ac1ca899eefa7b1d7500225329fda"
 dependencies = [
  "cef",
  "cef-rs-core",
@@ -714,7 +714,7 @@ dependencies = [
 [[package]]
 name = "cef-rs-ui"
 version = "0.1.0"
-source = "git+https://github.com/GrenAnHao/cef-rs-component?rev=9ddc3a795b8c83d312053d1353505978834a5c75#9ddc3a795b8c83d312053d1353505978834a5c75"
+source = "git+https://github.com/GrenAnHao/cef-rs-component?rev=be22e2e7873ac1ca899eefa7b1d7500225329fda#be22e2e7873ac1ca899eefa7b1d7500225329fda"
 dependencies = [
  "async-channel",
  "cef-rs-core",

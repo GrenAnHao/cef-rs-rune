@@ -17,7 +17,7 @@ assert spec and spec.loader
 lint_mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lint_mod)
 
-COMP_REV = "9ddc3a795b8c83d312053d1353505978834a5c75"
+COMP_REV = "be22e2e7873ac1ca899eefa7b1d7500225329fda"
 RUNE_REV = "ad96031c446920414335fa83d6bab767a2e0927b"
 CEF_REV = "7b6bf84e76e919790bd61df077e29dc4132eb5e2"
 
